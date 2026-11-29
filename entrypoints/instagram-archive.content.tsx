@@ -8,6 +8,11 @@ import {
 import { authStatusStorage } from "@/lib/auth/storage";
 import type { AuthStatus } from "@/lib/auth/types";
 import { clampHoverPosition, resolveHoveredPost } from "@/lib/instagram/hover";
+import {
+  fetchInstagramPostMetadata,
+  logInstagramMetadataFailure,
+  logInstagramPostMetadata,
+} from "@/lib/instagram/metadata";
 import { normalizeInstagramPostUrl } from "@/lib/instagram/url";
 import type { ArchivePostResponse } from "@/lib/posts/types";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
@@ -49,6 +54,20 @@ export default defineContentScript({
           type: "POST_ARCHIVE",
           url: canonicalUrl,
         }) as Promise<ArchivePostResponse | undefined>,
+      inspectPostV2: async (canonicalUrl) => {
+        const result = await fetchInstagramPostMetadata(canonicalUrl, {
+          origin: window.location.origin,
+          currentPageUrl: window.location.href,
+          cookie: document.cookie,
+          doc: document,
+        });
+        if (result.ok) {
+          logInstagramPostMetadata(result.metadata);
+          return { ok: true, metadata: result.metadata };
+        }
+        logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
+        return { ok: false, error: result.error };
+      },
       onVisibilityChange: () => {
         void reconcileUi();
       },

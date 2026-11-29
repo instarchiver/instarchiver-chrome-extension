@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractInstagramShortcode,
   isAllowedInstagramOrigin,
   normalizeInstagramPostUrl,
+  shortcodeToMediaId,
   validateInstagramUsername,
 } from "@/lib/instagram/url";
 
@@ -90,5 +92,45 @@ describe("isAllowedInstagramOrigin", () => {
     expect(isAllowedInstagramOrigin("http://www.instagram.com/p/AbC/")).toBe(false);
     expect(isAllowedInstagramOrigin("https://evil.com/p/AbC/")).toBe(false);
     expect(isAllowedInstagramOrigin(undefined)).toBe(false);
+  });
+});
+
+describe("extractInstagramShortcode", () => {
+  it.each([
+    ["https://www.instagram.com/p/Df4Cd5oH9Gv/", "Df4Cd5oH9Gv"],
+    ["https://www.instagram.com/reel/Cx1a2b3c/?utm_source=ig", "Cx1a2b3c"],
+    ["https://m.instagram.com/reels/Cx1a2b3c/", "Cx1a2b3c"],
+    ["https://instagr.am/tv/TV_99/", "TV_99"],
+    ["https://www.instagram.com/alice.doe/p/AbC123_-/", "AbC123_-"],
+    ["https://www.instagram.com/p/C9xYz123456ABCDEFGHIJKLMN_1234567890/", "C9xYz123456ABCDEFGHIJKLMN_1234567890"],
+  ])("extracts shortcode from %s -> %s", (input, expected) => {
+    expect(extractInstagramShortcode(input)).toBe(expected);
+  });
+
+  it.each([
+    "https://www.instagram.com/share/BA12345678/",
+    "https://www.instagram.com/share/p/BA12345678/",
+    "https://www.instagram.com/share/reel/BA12345678/",
+    "https://www.instagram.com/alice/",
+    "https://evil.com/p/AbC123/",
+    null,
+  ])("returns null for %j", (input) => {
+    expect(extractInstagramShortcode(input)).toBeNull();
+  });
+});
+
+describe("shortcodeToMediaId", () => {
+  it("decodes standard 64-bit Instagram shortcodes with BigInt precision", () => {
+    expect(shortcodeToMediaId("Df4Cd5oH9Gv")).toBe("4032984317144584623");
+    expect(shortcodeToMediaId("B")).toBe("1");
+    expect(shortcodeToMediaId("C")).toBe("2");
+  });
+
+  it("rejects empty strings, zero-valued shortcodes, invalid characters, and oversized codes", () => {
+    expect(shortcodeToMediaId(null)).toBeNull();
+    expect(shortcodeToMediaId("")).toBeNull();
+    expect(shortcodeToMediaId("AAAA")).toBeNull();
+    expect(shortcodeToMediaId("abc$123")).toBeNull();
+    expect(shortcodeToMediaId("A".repeat(29))).toBeNull();
   });
 });

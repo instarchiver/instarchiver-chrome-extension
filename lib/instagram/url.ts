@@ -35,6 +35,10 @@ const SHARE_PATH_RE = /^\/share\/(?:(p|reel)\/)?([A-Za-z0-9_-]+)\/?$/;
 const USER_POST_PATH_RE = /^\/([^/]+)\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)\/?$/;
 const DOT_SEGMENT_RE = /(?:^|\/)\.\.?(?:\/|$)/;
 
+export const INSTAGRAM_SHORTCODE_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_STANDARD_SHORTCODE_LEN = 28;
+
 export function validateInstagramUsername(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   let candidate = raw.trim();
@@ -135,4 +139,47 @@ export function isAllowedInstagramOrigin(rawUrl: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+export function extractInstagramShortcode(rawUrl: unknown): string | null {
+  const canonicalUrl = normalizeInstagramPostUrl(rawUrl);
+  if (!canonicalUrl) return null;
+
+  const pathname = new URL(canonicalUrl).pathname;
+  if (SHARE_PATH_RE.test(pathname)) {
+    return null;
+  }
+
+  const postMatch = POST_PATH_RE.exec(pathname);
+  if (postMatch) {
+    return postMatch[1];
+  }
+
+  const userPostMatch = USER_POST_PATH_RE.exec(pathname);
+  if (userPostMatch && validateInstagramUsername(userPostMatch[1]) !== null) {
+    return userPostMatch[2];
+  }
+
+  return null;
+}
+
+export function shortcodeToMediaId(shortcode: string | null): string | null {
+  if (typeof shortcode !== "string" || shortcode.length === 0 || shortcode.length > MAX_STANDARD_SHORTCODE_LEN) {
+    return null;
+  }
+
+  let id = 0n;
+  for (let i = 0; i < shortcode.length; i += 1) {
+    const index = INSTAGRAM_SHORTCODE_ALPHABET.indexOf(shortcode[i]);
+    if (index === -1) {
+      return null;
+    }
+    id = id * 64n + BigInt(index);
+  }
+
+  if (id <= 0n) {
+    return null;
+  }
+
+  return id.toString();
 }

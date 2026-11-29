@@ -286,4 +286,84 @@ describe("createInstagramArchiveStore", () => {
     });
     store.dispose();
   });
+
+  it("manages v2 metadata inspection state independently of archive state", async () => {
+    const sampleMetadata = {
+      source: "api_v1_media_info" as const,
+      fetchedAt: "2026-11-29T12:00:00.000Z",
+      url: "https://www.instagram.com/p/PRIV123/",
+      id: "123_1",
+      pk: "123",
+      shortcode: "PRIV123",
+      mediaType: "image" as const,
+      productType: "feed",
+      isPrivateAccount: true,
+      takenAt: 1_700_000_000,
+      takenAtIso: "2023-11-14T22:13:20.000Z",
+      caption: "Private post",
+      accessibilityCaption: null,
+      owner: null,
+      coauthors: [],
+      metrics: {
+        likeCount: 10,
+        commentCount: 2,
+        playCount: null,
+        viewCount: null,
+        reshareCount: null,
+      },
+      dimensions: { width: 1080, height: 1080 },
+      location: null,
+      music: null,
+      taggedUsers: [],
+      media: [],
+      raw: {},
+    };
+
+    const inspectPostV2 = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "Instagram session required" })
+      .mockResolvedValueOnce({ ok: true, metadata: sampleMetadata })
+      .mockResolvedValueOnce({ ok: true, metadata: sampleMetadata });
+
+    const store = createInstagramArchiveStore({
+      sendArchiveMessage: vi.fn(),
+      inspectPostV2,
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl("https://www.instagram.com/p/PRIV123/");
+
+    await store.inspectUrlV2("https://www.instagram.com/p/PRIV123/");
+    expect(store.getSnapshot().v2State).toEqual({
+      status: "error",
+      error: "Instagram session required",
+    });
+    expect(store.getSnapshot().urlState).toEqual({ status: "idle" });
+
+    store.clearV2Error("https://www.instagram.com/p/PRIV123/");
+    expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
+
+    await store.inspectUrlV2("https://www.instagram.com/p/PRIV123/");
+    expect(store.getSnapshot().v2State).toEqual({
+      status: "success",
+      metadata: sampleMetadata,
+    });
+
+    // Clicking v2 again after success re-fetches and re-logs metadata.
+    await store.inspectUrlV2("https://www.instagram.com/p/PRIV123/");
+    expect(inspectPostV2).toHaveBeenCalledTimes(3);
+
+    // Hover state mirrors the per-URL v2 map and clears on logout.
+    store.setCurrentUrl(null);
+    store.setHoverTarget({ url: "https://www.instagram.com/p/PRIV123/", top: 200, left: 300 });
+    expect(store.getSnapshot().hoverV2State).toEqual({
+      status: "success",
+      metadata: sampleMetadata,
+    });
+
+    store.syncAuthStatus({ authenticated: false, userId: null });
+    expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
+    expect(store.getSnapshot().hoverV2State).toEqual({ status: "idle" });
+    store.dispose();
+  });
 });

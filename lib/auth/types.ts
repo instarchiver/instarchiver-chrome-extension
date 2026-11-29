@@ -16,6 +16,11 @@ export interface AuthSession {
   user: AuthUser;
 }
 
+export interface AuthStatus {
+  authenticated: boolean;
+  userId: number | null;
+}
+
 export interface PendingAuth {
   state: string;
   tabId: number;
@@ -26,6 +31,7 @@ export type AuthMessage =
   | { type: "AUTH_START_LOGIN" }
   | { type: "AUTH_CALLBACK"; state: unknown; tokens: unknown }
   | { type: "AUTH_SYNC_ME" }
+  | { type: "AUTH_GET_STATUS" }
   | { type: "AUTH_LOGOUT" };
 
 export interface StartLoginResponse {
@@ -54,6 +60,7 @@ const AUTH_MESSAGE_TYPES = new Set([
   "AUTH_START_LOGIN",
   "AUTH_CALLBACK",
   "AUTH_SYNC_ME",
+  "AUTH_GET_STATUS",
   "AUTH_LOGOUT",
 ]);
 

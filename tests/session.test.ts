@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthExpiredError } from "@/lib/api/client";
 import { createSessionManager, type StorageSlot } from "@/lib/auth/session";
-import type { AuthSession, AuthUser, PendingAuth } from "@/lib/auth/types";
+import type { AuthSession, AuthStatus, AuthUser, PendingAuth } from "@/lib/auth/types";
 
 function createMemorySlot<T>(initial: T): StorageSlot<T> {
   let value = initial;
@@ -36,18 +36,28 @@ function setup({
   initialPending = null,
   fetchFn = vi.fn() as unknown as typeof fetch,
   createTab = vi.fn(async () => ({ id: 101 })),
+  keepAlive,
+  keepAliveIntervalMs,
 }: {
   initialSession?: AuthSession | null;
   initialPending?: PendingAuth | null;
   fetchFn?: typeof fetch;
   createTab?: (url: string) => Promise<{ id?: number }>;
+  keepAlive?: () => Promise<unknown>;
+  keepAliveIntervalMs?: number;
 } = {}) {
   const sessionStorage = createMemorySlot<AuthSession | null>(initialSession);
+  const statusStorage = createMemorySlot<AuthStatus>(
+    initialSession
+      ? { authenticated: true, userId: initialSession.user.id }
+      : { authenticated: false, userId: null }
+  );
   const pendingStorage = createMemorySlot<PendingAuth | null>(initialPending);
   let nowMs = 1_000_000;
 
   const manager = createSessionManager({
     sessionStorage,
+    statusStorage,
     pendingStorage,
     createTab,
     runtimeId: "ext-id",
@@ -56,11 +66,14 @@ function setup({
     apiBaseUrl: "https://api.instarchiver.net",
     fetchFn,
     now: () => nowMs,
+    keepAlive,
+    keepAliveIntervalMs,
   });
 
   return {
     manager,
     sessionStorage,
+    statusStorage,
     pendingStorage,
     createTab,
     advanceTime: (ms: number) => {
@@ -68,6 +81,10 @@ function setup({
     },
   };
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("createSessionManager", () => {
   it("deduplicates concurrent startLogin calls and uses hash state", async () => {
@@ -282,5 +299,143 @@ describe("createSessionManager", () => {
 
     await manager.handleTabRemoved(42);
     expect(await pendingStorage.getValue()).toBeNull();
+  });
+
+  it("syncs authStatusStorage across startup backfill, login, and logout", async () => {
+    const fetchFn = vi.fn(async () => jsonResponse(SAMPLE_USER)) as unknown as typeof fetch;
+    const { manager, sessionStorage, statusStorage, pendingStorage } = setup({
+      fetchFn,
+    });
+
+    await statusStorage.setValue({ authenticated: false, userId: null });
+    await sessionStorage.setValue({
+      tokens: { access: "a1", refresh: "r1" },
+      user: SAMPLE_USER,
+    });
+    await manager.syncAuthStatus();
+    expect(await statusStorage.getValue()).toEqual({ authenticated: true, userId: 7 });
+
+    await statusStorage.setValue({ authenticated: false, userId: null });
+    expect(await manager.getAuthStatus()).toEqual({ authenticated: true, userId: 7 });
+    expect(await statusStorage.getValue()).toEqual({ authenticated: true, userId: 7 });
+
+    await manager.logout();
+    expect(await statusStorage.getValue()).toEqual({ authenticated: false, userId: null });
+
+    await pendingStorage.setValue({ state: "s1", tabId: 42, createdAt: 1_000_000 });
+    const loginResult = await manager.completeLogin(
+      { state: "s1", tokens: { access: "a2", refresh: "r2" } },
+      {
+        id: "ext-id",
+        tab: { id: 42 },
+        frameId: 0,
+        url: "https://instarchiver.net/extensions/chrome/auth",
+      }
+    );
+    expect(loginResult).toEqual({ ok: true });
+    expect(await statusStorage.getValue()).toEqual({ authenticated: true, userId: 7 });
+  });
+
+  it("deduplicates concurrent archivePost calls, pings keepAlive, and isolates logout", async () => {
+    vi.useFakeTimers();
+    let resolveFetch!: (res: Response) => void;
+    let markStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const keepAlive = vi.fn(async () => ({ os: "linux" }));
+
+    const fetchFn = vi.fn(() => {
+      markStarted();
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const { manager } = setup({
+      initialSession: {
+        tokens: { access: "a1", refresh: "r1" },
+        user: SAMPLE_USER,
+      },
+      fetchFn,
+      keepAlive,
+      keepAliveIntervalMs: 1_000,
+    });
+
+    expect(await manager.archivePost("https://www.instagram.com/stories/a/1/")).toEqual({
+      ok: false,
+      code: "INVALID_URL",
+      error: "Enter a valid Instagram post or reel URL.",
+    });
+
+    const p1 = manager.archivePost("https://instagram.com/p/C_abc123?utm_source=ig");
+    const p2 = manager.archivePost("https://www.instagram.com/p/C_abc123/");
+    await fetchStarted;
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(keepAlive).toHaveBeenCalledTimes(2);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    resolveFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 201));
+    await expect(Promise.all([p1, p2])).resolves.toEqual([
+      {
+        ok: true,
+        created: true,
+        post: {
+          id: "123456",
+          username: "alice",
+          postUrl: "https://instarchiver.net/posts/123456",
+        },
+      },
+      {
+        ok: true,
+        created: true,
+        post: {
+          id: "123456",
+          username: "alice",
+          postUrl: "https://instarchiver.net/posts/123456",
+        },
+      },
+    ]);
+
+    // Interval should be cleared once all requests settle.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(keepAlive).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts in-flight archivePost on logout without letting stale epoch wipe new login", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let markStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const fetchFn = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      markStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    const { manager } = setup({
+      initialSession: {
+        tokens: { access: "a1", refresh: "r1" },
+        user: SAMPLE_USER,
+      },
+      fetchFn,
+    });
+
+    const archivePromise = manager.archivePost("https://www.instagram.com/p/C_abc123/");
+    await fetchStarted;
+    await manager.logout();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(archivePromise).resolves.toEqual({
+      ok: false,
+      code: "SESSION_EXPIRED",
+      error: "Session changed. Please sign in again.",
+    });
   });
 });

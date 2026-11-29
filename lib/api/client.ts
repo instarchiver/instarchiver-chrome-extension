@@ -20,7 +20,8 @@ export class ApiError extends Error {
   constructor(
     public readonly status: number,
     public readonly url: string,
-    public readonly body?: unknown
+    public readonly body?: unknown,
+    public readonly retryAfter?: string | null
   ) {
     super(`Request failed (${status}): ${url}`);
     this.name = "ApiError";
@@ -67,7 +68,19 @@ export async function classifyAuthFailure(res: Response): Promise<AuthFailureKin
   return "none";
 }
 
-function buildRequestInit(init: RequestInit, access?: string): RequestInit {
+function buildRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (externalSignal && typeof AbortSignal.any === "function") {
+    return AbortSignal.any([externalSignal, timeoutSignal]);
+  }
+  return externalSignal ?? timeoutSignal;
+}
+
+function buildRequestInit(
+  init: RequestInit,
+  access?: string,
+  timeoutMs = FETCH_TIMEOUT_MS
+): RequestInit {
   const headers = new Headers(init.headers);
   if (access) headers.set("Authorization", `Bearer ${access}`);
   else headers.delete("Authorization");
@@ -77,7 +90,7 @@ function buildRequestInit(init: RequestInit, access?: string): RequestInit {
     headers,
     // Omit cookies so Django SessionAuthentication cannot override Bearer JWTs.
     credentials: "omit",
-    signal: init.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: buildRequestSignal(timeoutMs, init.signal ?? undefined),
   };
 }
 
@@ -141,62 +154,76 @@ export async function fetchMeWithAccessToken(
 
 export interface ApiClientDeps extends RequestOptions {
   getAccessToken: () => Promise<string | undefined>;
-  refreshSession: () => Promise<AuthTokens>;
-  onAuthExpired: () => Promise<void>;
+  getEpoch?: () => number;
+  refreshSession: (expectedEpoch?: number) => Promise<AuthTokens>;
+  onAuthExpired: (expectedEpoch?: number) => Promise<void>;
 }
+
+export type FetchRequestInit = RequestInit & {
+  auth?: boolean;
+  timeoutMs?: number;
+};
 
 export function createApiClient({
   getAccessToken,
+  getEpoch,
   refreshSession,
   onAuthExpired,
   baseUrl = API_BASE_URL,
   fetchFn = fetch,
 }: ApiClientDeps) {
-  async function fetchJson<T>(
+  async function fetchJsonWithStatus<T>(
     path: string,
-    init: RequestInit & { auth?: boolean } = {}
-  ): Promise<T> {
-    const { auth = true, ...requestInit } = init;
+    init: FetchRequestInit = {}
+  ): Promise<{ status: number; data: T }> {
+    const { auth = true, timeoutMs = FETCH_TIMEOUT_MS, ...requestInit } = init;
     const url = buildApiUrl(path, baseUrl);
+    const requestEpoch = getEpoch?.();
     const access = auth ? await getAccessToken() : undefined;
 
     if (auth && !access) {
       throw new AuthExpiredError("No access token available");
     }
 
-    let res = await fetchFn(url, buildRequestInit(requestInit, access));
+    let res = await fetchFn(url, buildRequestInit(requestInit, access, timeoutMs));
 
     if (auth) {
       const failure = await classifyAuthFailure(res);
       if (failure === "terminal") {
-        await onAuthExpired();
+        await onAuthExpired(requestEpoch);
         throw new AuthExpiredError("Account is inactive or unavailable");
       }
 
       if (failure === "refreshable") {
-        const nextTokens = await refreshSession();
-        res = await fetchFn(url, buildRequestInit(requestInit, nextTokens.access));
+        const nextTokens = await refreshSession(requestEpoch);
+        res = await fetchFn(url, buildRequestInit(requestInit, nextTokens.access, timeoutMs));
 
         const retryFailure = await classifyAuthFailure(res);
         if (retryFailure !== "none") {
-          await onAuthExpired();
+          await onAuthExpired(requestEpoch);
           throw new AuthExpiredError("Session expired");
         }
       }
     }
 
+    const retryAfter = res.headers?.get?.("Retry-After") ?? null;
     const body = await parseJsonSafe(res);
     if (!res.ok) {
-      throw new ApiError(res.status, url, body);
+      throw new ApiError(res.status, url, body, retryAfter);
     }
     if (body === undefined) {
-      throw new ApiError(res.status, url, undefined);
+      throw new ApiError(res.status, url, undefined, retryAfter);
     }
 
-    return body as T;
+    return { status: res.status, data: body as T };
   }
 
-  return { fetchJson };
+  async function fetchJson<T>(path: string, init: FetchRequestInit = {}): Promise<T> {
+    const { data } = await fetchJsonWithStatus<T>(path, init);
+    return data;
+  }
+
+  return { fetchJson, fetchJsonWithStatus };
 }
 
 export async function getMe(

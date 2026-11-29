@@ -115,6 +115,13 @@ export function useExtensionAuth() {
     }
   }
 
+  function markSessionExpired(message = "Your session expired. Please sign in again.") {
+    requestSeqRef.current += 1;
+    setIsSyncing(false);
+    setSessionExpired(true);
+    setError(message);
+  }
+
   return {
     user: session?.user ?? null,
     isHydrating,
@@ -125,5 +132,6 @@ export function useExtensionAuth() {
     login,
     logout,
     retrySync: runSyncMe,
+    markSessionExpired,
   };
 }

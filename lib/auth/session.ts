@@ -5,17 +5,23 @@ import {
   getMe,
   refreshAccessToken,
 } from "../api/client";
+import { normalizeInstagramPostUrl } from "../instagram/url";
+import { archivePostRequest, mapArchiveError } from "../posts/archive";
+import type { ArchivePostResponse } from "../posts/types";
 import { AUTH_PENDING_TTL_MS, EXTENSION_AUTH_PATH, validateAuthCallback } from "./handshake";
 import {
   isAuthTokens,
   type AuthCallbackResponse,
   type AuthSession,
+  type AuthStatus,
   type AuthTokens,
   type LogoutResponse,
   type PendingAuth,
   type StartLoginResponse,
   type SyncMeResponse,
 } from "./types";
+
+const DEFAULT_KEEP_ALIVE_INTERVAL_MS = 20_000;
 
 export interface StorageSlot<T> {
   getValue: () => Promise<T>;
@@ -32,6 +38,7 @@ export interface CallbackSender {
 
 export interface SessionManagerDeps {
   sessionStorage: StorageSlot<AuthSession | null>;
+  statusStorage?: StorageSlot<AuthStatus>;
   pendingStorage: StorageSlot<PendingAuth | null>;
   createTab: (url: string) => Promise<{ id?: number }>;
   runtimeId: string;
@@ -40,11 +47,14 @@ export interface SessionManagerDeps {
   apiBaseUrl: string;
   fetchFn?: typeof fetch;
   now?: () => number;
+  keepAlive?: () => Promise<unknown>;
+  keepAliveIntervalMs?: number;
 }
 
-/** Coordinates extension auth state, handoff validation, and single-flight JWT refresh. */
+/** Coordinates extension auth state, handoff validation, archiving, and JWT refresh. */
 export function createSessionManager({
   sessionStorage,
+  statusStorage,
   pendingStorage,
   createTab,
   runtimeId,
@@ -53,21 +63,82 @@ export function createSessionManager({
   apiBaseUrl,
   fetchFn = fetch,
   now = Date.now,
+  keepAlive,
+  keepAliveIntervalMs = DEFAULT_KEEP_ALIVE_INTERVAL_MS,
 }: SessionManagerDeps) {
   let sessionEpoch = 0;
   let refreshPromise: Promise<AuthTokens> | null = null;
   let startLoginPromise: Promise<StartLoginResponse> | null = null;
   let isCompletingLogin = false;
+  const inFlightArchives = new Map<string, Promise<ArchivePostResponse>>();
+  const activeArchiveControllers = new Set<AbortController>();
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
   const requestOpts = { baseUrl: apiBaseUrl, fetchFn };
 
-  async function clearSession(): Promise<void> {
-    sessionEpoch += 1;
-    refreshPromise = null;
-    await sessionStorage.removeValue();
+  function ensureKeepAlive() {
+    if (!keepAlive || keepAliveTimer !== null) return;
+    keepAliveTimer = setInterval(() => {
+      void keepAlive().catch(() => {});
+    }, keepAliveIntervalMs);
   }
 
-  function refreshSession(): Promise<AuthTokens> {
+  function stopKeepAliveIfIdle() {
+    if (activeArchiveControllers.size === 0 && keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+  }
+
+  function abortAllInFlightArchives() {
+    for (const controller of activeArchiveControllers) {
+      controller.abort();
+    }
+    activeArchiveControllers.clear();
+    inFlightArchives.clear();
+    stopKeepAliveIfIdle();
+  }
+
+  async function syncStatusFromSession(session: AuthSession | null): Promise<void> {
+    if (!statusStorage) return;
+    await statusStorage.setValue(
+      session
+        ? { authenticated: true, userId: session.user.id }
+        : { authenticated: false, userId: null }
+    );
+  }
+
+  async function syncAuthStatus(): Promise<void> {
+    const current = await sessionStorage.getValue();
+    await syncStatusFromSession(current);
+  }
+
+  async function getAuthStatus(): Promise<AuthStatus> {
+    const current = await sessionStorage.getValue();
+    const status: AuthStatus = current?.user
+      ? { authenticated: true, userId: current.user.id }
+      : { authenticated: false, userId: null };
+    if (statusStorage) {
+      await statusStorage.setValue(status);
+    }
+    return status;
+  }
+
+  async function clearSession(expectedEpoch?: number): Promise<void> {
+    if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
+      return;
+    }
+    sessionEpoch += 1;
+    refreshPromise = null;
+    abortAllInFlightArchives();
+    await sessionStorage.removeValue();
+    await syncStatusFromSession(null);
+  }
+
+  function refreshSession(expectedEpoch?: number): Promise<AuthTokens> {
+    if (expectedEpoch !== undefined && expectedEpoch !== sessionEpoch) {
+      return Promise.reject(new AuthExpiredError("Session changed during request"));
+    }
     if (refreshPromise) return refreshPromise;
 
     const startEpoch = sessionEpoch;
@@ -90,7 +161,7 @@ export function createSessionManager({
         return nextTokens;
       } catch (error) {
         if (error instanceof AuthExpiredError && sessionEpoch === startEpoch) {
-          await clearSession();
+          await clearSession(startEpoch);
         }
         throw error;
       } finally {
@@ -107,6 +178,7 @@ export function createSessionManager({
   const apiClient = createApiClient({
     baseUrl: apiBaseUrl,
     fetchFn,
+    getEpoch: () => sessionEpoch,
     getAccessToken: async () => (await sessionStorage.getValue())?.tokens.access,
     refreshSession,
     onAuthExpired: clearSession,
@@ -200,10 +272,13 @@ export function createSessionManager({
         const verified = await verifyTokensWithBackend(payload.tokens);
         sessionEpoch += 1;
         refreshPromise = null;
-        await sessionStorage.setValue({
+        abortAllInFlightArchives();
+        const nextSession = {
           tokens: verified.tokens,
           user: verified.user,
-        });
+        };
+        await sessionStorage.setValue(nextSession);
+        await syncStatusFromSession(nextSession);
         await pendingStorage.removeValue();
         return { ok: true };
       } catch (error) {
@@ -228,6 +303,7 @@ export function createSessionManager({
     const startEpoch = sessionEpoch;
     const current = await sessionStorage.getValue();
     if (!current) {
+      await syncStatusFromSession(null);
       return { ok: true, user: null, expired: false };
     }
 
@@ -236,10 +312,12 @@ export function createSessionManager({
       if (sessionEpoch === startEpoch) {
         const latest = await sessionStorage.getValue();
         if (latest) {
-          await sessionStorage.setValue({
+          const updatedSession = {
             tokens: latest.tokens,
             user,
-          });
+          };
+          await sessionStorage.setValue(updatedSession);
+          await syncStatusFromSession(updatedSession);
         }
       }
       return { ok: true, user, expired: false };
@@ -274,10 +352,81 @@ export function createSessionManager({
     }
   }
 
+  async function archivePost(rawUrl: unknown): Promise<ArchivePostResponse> {
+    const canonicalUrl = normalizeInstagramPostUrl(rawUrl);
+    if (!canonicalUrl) {
+      return {
+        ok: false,
+        code: "INVALID_URL",
+        error: "Enter a valid Instagram post or reel URL.",
+      };
+    }
+
+    const current = await sessionStorage.getValue();
+    if (!current?.tokens.access) {
+      await syncStatusFromSession(null);
+      return {
+        ok: false,
+        code: "SESSION_EXPIRED",
+        error: "Please sign in with Instarchiver first.",
+      };
+    }
+
+    const startEpoch = sessionEpoch;
+    const key = `${startEpoch}:${canonicalUrl}`;
+    const existing = inFlightArchives.get(key);
+    if (existing) return existing;
+
+    const controller = new AbortController();
+    activeArchiveControllers.add(controller);
+    ensureKeepAlive();
+
+    let promise!: Promise<ArchivePostResponse>;
+    promise = (async (): Promise<ArchivePostResponse> => {
+      try {
+        const result = await archivePostRequest(
+          apiClient,
+          canonicalUrl,
+          siteUrl,
+          controller.signal
+        );
+        if (controller.signal.aborted || sessionEpoch !== startEpoch) {
+          return {
+            ok: false,
+            code: "SESSION_EXPIRED",
+            error: "Session changed. Please sign in again.",
+          };
+        }
+        return { ok: true, created: result.created, post: result.post };
+      } catch (error) {
+        if (controller.signal.aborted || sessionEpoch !== startEpoch) {
+          return {
+            ok: false,
+            code: "SESSION_EXPIRED",
+            error: "Session changed. Please sign in again.",
+          };
+        }
+        return mapArchiveError(error);
+      } finally {
+        activeArchiveControllers.delete(controller);
+        stopKeepAliveIfIdle();
+        if (inFlightArchives.get(key) === promise) {
+          inFlightArchives.delete(key);
+        }
+      }
+    })();
+
+    inFlightArchives.set(key, promise);
+    return promise;
+  }
+
   return {
     startLogin,
     completeLogin,
     syncMe,
+    syncAuthStatus,
+    getAuthStatus,
+    archivePost,
     logout,
     refreshSession,
     handleTabRemoved,

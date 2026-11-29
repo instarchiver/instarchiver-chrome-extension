@@ -31,7 +31,7 @@ export default defineConfig({
 
     return {
       name: "Instarchiver",
-      description: "Sign in and connect with your Instarchiver account.",
+      description: "Archive Instagram posts directly to your Instarchiver account.",
       permissions: ["storage"],
       host_permissions: [`${apiOrigin}/*`],
       icons: iconSet,

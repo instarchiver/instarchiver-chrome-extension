@@ -162,4 +162,60 @@ describe("createApiClient", () => {
     await expect(client.fetchJson("/authentication/me/")).rejects.toBeInstanceOf(TypeError);
     expect(onAuthExpired).not.toHaveBeenCalled();
   });
+
+  it("returns HTTP status via fetchJsonWithStatus, captures Retry-After, and passes epoch on retry", async () => {
+    let attempt = 0;
+    const signals: AbortSignal[] = [];
+    const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      attempt += 1;
+      if (init?.signal) signals.push(init.signal);
+      if (attempt === 1) {
+        return jsonResponse({ code: "token_not_valid" }, 401);
+      }
+      return jsonResponse({ id: "999" }, 201);
+    }) as unknown as typeof fetch;
+
+    const refreshSession = vi.fn(async (epoch?: number) => {
+      expect(epoch).toBe(4);
+      return { access: "fresh", refresh: "fresh-r" };
+    });
+
+    const client = createApiClient({
+      baseUrl: "https://api.instarchiver.net",
+      fetchFn,
+      getEpoch: () => 4,
+      getAccessToken: async () => "stale",
+      refreshSession,
+      onAuthExpired: async () => {},
+    });
+
+    const result = await client.fetchJsonWithStatus<{ id: string }>("/instagram/posts/", {
+      method: "POST",
+      timeoutMs: 65_000,
+    });
+    expect(result).toEqual({ status: 201, data: { id: "999" } });
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).not.toBe(signals[1]);
+
+    const throttledFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ detail: "Slow down" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "45" },
+        })
+    ) as unknown as typeof fetch;
+
+    const throttledClient = createApiClient({
+      baseUrl: "https://api.instarchiver.net",
+      fetchFn: throttledFetch,
+      getAccessToken: async () => "valid",
+      refreshSession: async () => ({ access: "a", refresh: "r" }),
+      onAuthExpired: async () => {},
+    });
+
+    await expect(throttledClient.fetchJson("/instagram/posts/")).rejects.toMatchObject({
+      status: 429,
+      retryAfter: "45",
+    });
+  });
 });

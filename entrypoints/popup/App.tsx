@@ -1,13 +1,17 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import {
+  Archive,
   ArrowClockwise,
   ArrowSquareOut,
+  CheckCircle,
   GoogleLogo,
   SignOut,
   User,
   WarningCircle,
 } from "@phosphor-icons/react";
+import { browser } from "wxt/browser";
 import { SITE_URL } from "@/lib/config";
+import type { ArchivePostResponse, ArchivedPostSummary } from "@/lib/posts/types";
 import { useExtensionAuth } from "./use-auth";
 
 const PRIMARY_BUTTON =
@@ -46,7 +50,54 @@ export default function App() {
     login,
     logout,
     retrySync,
+    markSessionExpired,
   } = useExtensionAuth();
+
+  const [postUrl, setPostUrl] = useState("");
+  const [isArchiving, setIsArchiving] = useState(false);
+  const [archiveError, setArchiveError] = useState<string>();
+  const [archivedResult, setArchivedResult] = useState<{
+    created: boolean;
+    post: ArchivedPostSummary;
+  } | null>(null);
+
+  async function handleArchiveSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (isArchiving || !postUrl.trim()) return;
+
+    setIsArchiving(true);
+    setArchiveError(undefined);
+    setArchivedResult(null);
+
+    try {
+      const response = (await browser.runtime.sendMessage({
+        type: "POST_ARCHIVE",
+        url: postUrl.trim(),
+      })) as ArchivePostResponse | undefined;
+
+      if (!response) {
+        setArchiveError("Could not reach the background service.");
+        return;
+      }
+
+      if (response.ok) {
+        setArchivedResult({ created: response.created, post: response.post });
+        setPostUrl("");
+        return;
+      }
+
+      if (response.code === "SESSION_EXPIRED") {
+        markSessionExpired(response.error);
+        return;
+      }
+
+      setArchiveError(response.error);
+    } catch {
+      setArchiveError("Could not reach the background service.");
+    } finally {
+      setIsArchiving(false);
+    }
+  }
 
   const displayName = user ? user.name || user.username : "";
 
@@ -119,6 +170,67 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            <form
+              onSubmit={(event) => void handleArchiveSubmit(event)}
+              className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3"
+            >
+              <label
+                htmlFor="instarchiver-post-url"
+                className="text-xs font-medium text-foreground"
+              >
+                Archive post by URL
+              </label>
+              <input
+                id="instarchiver-post-url"
+                type="url"
+                value={postUrl}
+                onChange={(event) => {
+                  setPostUrl(event.target.value);
+                  if (archiveError) setArchiveError(undefined);
+                }}
+                placeholder="https://www.instagram.com/p/..."
+                disabled={isArchiving}
+                className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={isArchiving || !postUrl.trim()}
+                className={PRIMARY_BUTTON}
+              >
+                <Archive size={16} weight="bold" aria-hidden="true" />
+                {isArchiving ? "Archiving..." : "Archive post"}
+              </button>
+
+              {archiveError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {archiveError}
+                </p>
+              )}
+
+              {archivedResult && (
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-muted px-2.5 py-2 text-xs text-foreground">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <CheckCircle
+                      size={15}
+                      weight="fill"
+                      className="shrink-0 text-success"
+                      aria-hidden="true"
+                    />
+                    {archivedResult.created ? "Archived" : "Already archived"}
+                  </span>
+                  <a
+                    href={archivedResult.post.postUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-accent hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                  >
+                    View
+                    <ArrowSquareOut size={13} aria-hidden="true" />
+                  </a>
+                </div>
+              )}
+            </form>
 
             <a
               href={SITE_URL}

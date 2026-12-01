@@ -352,7 +352,11 @@ export function createSessionManager({
     }
   }
 
-  async function archivePost(rawUrl: unknown): Promise<ArchivePostResponse> {
+  function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  async function archivePost(rawUrl: unknown, rawPayload?: unknown): Promise<ArchivePostResponse> {
     const canonicalUrl = normalizeInstagramPostUrl(rawUrl);
     if (!canonicalUrl) {
       return {
@@ -360,6 +364,14 @@ export function createSessionManager({
         code: "INVALID_URL",
         error: "Enter a valid Instagram post or reel URL.",
       };
+    }
+
+    let validatedRaw: Record<string, unknown> | undefined;
+    if (rawPayload !== undefined) {
+      if (!isPlainObject(rawPayload)) {
+        return { ok: false, error: "Invalid raw post payload." };
+      }
+      validatedRaw = rawPayload;
     }
 
     const current = await sessionStorage.getValue();
@@ -373,7 +385,8 @@ export function createSessionManager({
     }
 
     const startEpoch = sessionEpoch;
-    const key = `${startEpoch}:${canonicalUrl}`;
+    const mode = validatedRaw !== undefined ? "raw" : "url";
+    const key = `${startEpoch}:${mode}:${canonicalUrl}`;
     const existing = inFlightArchives.get(key);
     if (existing) return existing;
 
@@ -388,7 +401,8 @@ export function createSessionManager({
           apiClient,
           canonicalUrl,
           siteUrl,
-          controller.signal
+          controller.signal,
+          validatedRaw
         );
         if (controller.signal.aborted || sessionEpoch !== startEpoch) {
           return {
@@ -406,7 +420,7 @@ export function createSessionManager({
             error: "Session changed. Please sign in again.",
           };
         }
-        return mapArchiveError(error);
+        return mapArchiveError(error, validatedRaw !== undefined);
       } finally {
         activeArchiveControllers.delete(controller);
         stopKeepAliveIfIdle();

@@ -1,7 +1,11 @@
 import type { AuthStatus } from "@/lib/auth/types";
 import type { HoverPostTarget } from "@/lib/instagram/hover";
 import type { InstagramPostMetadata } from "@/lib/instagram/metadata";
-import type { ArchivedPostSummary, ArchivePostResponse } from "@/lib/posts/types";
+import type {
+  ArchivedPostSummary,
+  ArchivePostErrorCode,
+  ArchivePostResponse,
+} from "@/lib/posts/types";
 
 export type UrlArchiveState =
   | { status: "idle" }
@@ -12,12 +16,26 @@ export type UrlArchiveState =
 export type UrlV2State =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "success"; metadata: InstagramPostMetadata }
+  | {
+      status: "success";
+      metadata: InstagramPostMetadata;
+      created?: boolean;
+      post?: ArchivedPostSummary;
+    }
   | { status: "error"; error: string };
 
 export type V2InspectResult =
-  | { ok: true; metadata: InstagramPostMetadata }
-  | { ok: false; error: string };
+  | {
+      ok: true;
+      metadata: InstagramPostMetadata;
+      created?: boolean;
+      post?: ArchivedPostSummary;
+    }
+  | { ok: false; code?: ArchivePostErrorCode; error: string };
+
+export interface V2InspectContext {
+  isStale: () => boolean;
+}
 
 export interface ArchiveOverlaySnapshot {
   currentUrl: string | null;
@@ -37,16 +55,20 @@ export function createInstagramArchiveStore({
   onVisibilityChange,
 }: {
   sendArchiveMessage: (canonicalUrl: string) => Promise<ArchivePostResponse | undefined>;
-  inspectPostV2?: (canonicalUrl: string) => Promise<V2InspectResult>;
+  inspectPostV2?: (
+    canonicalUrl: string,
+    context: V2InspectContext
+  ) => Promise<V2InspectResult>;
   onVisibilityChange?: () => void;
 }) {
   let currentUrl: string | null = null;
   let hoverTarget: HoverPostTarget | null = null;
   let activeUserId: number | null = null;
+  let authGeneration = 0;
   let byUrl: Record<string, UrlArchiveState> = {};
   let v2ByUrl: Record<string, UrlV2State> = {};
   const inFlightUrls = new Set<string>();
-  const inFlightV2Urls = new Set<string>();
+  const inFlightV2Urls = new Map<string, number>();
   let sessionExpiredNotice: string | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<() => void>();
@@ -134,6 +156,7 @@ export function createInstagramArchiveStore({
 
   function syncAuthStatus(status: AuthStatus) {
     if (!status.authenticated || status.userId !== activeUserId) {
+      authGeneration += 1;
       byUrl = {};
       v2ByUrl = {};
       inFlightUrls.clear();
@@ -225,22 +248,40 @@ export function createInstagramArchiveStore({
     if (inFlightV2Urls.has(url)) return;
 
     const requestUserId = activeUserId;
-    inFlightV2Urls.add(url);
+    const requestGen = authGeneration;
+    inFlightV2Urls.set(url, requestGen);
     v2ByUrl = { ...v2ByUrl, [url]: { status: "loading" } };
     notify();
 
     try {
       const result = inspectPostV2
-        ? await inspectPostV2(url)
+        ? await inspectPostV2(url, { isStale: () => authGeneration !== requestGen })
         : ({ ok: false, error: "Metadata inspector is unavailable." } satisfies V2InspectResult);
-      if (activeUserId !== requestUserId) {
+
+      if (!result.ok && result.code === "SESSION_EXPIRED") {
+        if (
+          activeUserId === requestUserId ||
+          (requestUserId !== null && activeUserId === null)
+        ) {
+          v2ByUrl = { ...v2ByUrl, [url]: { status: "idle" } };
+          showSessionExpiredNotice("Session expired. Open Instarchiver to sign in again.");
+        }
+        return;
+      }
+
+      if (authGeneration !== requestGen || activeUserId !== requestUserId) {
         return;
       }
 
       if (result.ok) {
         v2ByUrl = {
           ...v2ByUrl,
-          [url]: { status: "success", metadata: result.metadata },
+          [url]: {
+            status: "success",
+            metadata: result.metadata,
+            ...(result.created !== undefined ? { created: result.created } : {}),
+            ...(result.post !== undefined ? { post: result.post } : {}),
+          },
         };
       } else {
         v2ByUrl = {
@@ -250,7 +291,7 @@ export function createInstagramArchiveStore({
       }
       notify();
     } catch (error) {
-      if (activeUserId !== requestUserId) return;
+      if (authGeneration !== requestGen || activeUserId !== requestUserId) return;
       v2ByUrl = {
         ...v2ByUrl,
         [url]: {
@@ -260,7 +301,9 @@ export function createInstagramArchiveStore({
       };
       notify();
     } finally {
-      inFlightV2Urls.delete(url);
+      if (inFlightV2Urls.get(url) === requestGen) {
+        inFlightV2Urls.delete(url);
+      }
     }
   }
 
@@ -276,6 +319,7 @@ export function createInstagramArchiveStore({
   }
 
   function dispose() {
+    authGeneration += 1;
     clearNoticeTimer();
     listeners.clear();
   }

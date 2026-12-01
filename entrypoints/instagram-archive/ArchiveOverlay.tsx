@@ -68,6 +68,10 @@ function ArchivePill({
     ? "h-[34px] px-[10px] text-[12px]"
     : "h-[40px] px-[12px] text-[13px]";
   const iconSize = compact ? 14 : 16;
+  const v2Title =
+    v2State.status === "success" && v2State.post
+      ? `${v2State.created ? "Archived" : "Already archived"} (#${v2State.post.id}) — click to re-log and send raw payload (v2)`
+      : "Log post metadata to Console and send raw payload to backend (v2)";
 
   return (
     <>
@@ -148,8 +152,8 @@ function ArchivePill({
           onClick={() => void store.inspectUrlV2(url)}
           disabled={v2State.status === "loading"}
           aria-busy={v2State.status === "loading"}
-          aria-label="Inspect post metadata v2"
-          title="Log detailed post metadata to DevTools Console (v2)"
+          aria-label="Archive post raw metadata v2"
+          title={v2Title}
           className={`${BASE_PILL} ${v2HeightClass} gap-[6px] cursor-pointer border-border bg-card text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-80`}
         >
           {v2State.status === "loading" ? (

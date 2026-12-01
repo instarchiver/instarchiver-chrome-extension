@@ -438,4 +438,72 @@ describe("createSessionManager", () => {
       error: "Session changed. Please sign in again.",
     });
   });
+
+  it("forwards valid raw payloads, rejects non-object raw payloads, and isolates raw/url dedup", async () => {
+    let resolveUrlFetch!: (res: Response) => void;
+    let resolveRawFetch!: (res: Response) => void;
+    const fetchFn = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveUrlFetch = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveRawFetch = resolve;
+          })
+      ) as unknown as typeof fetch;
+
+    const { manager } = setup({
+      initialSession: {
+        tokens: { access: "a1", refresh: "r1" },
+        user: SAMPLE_USER,
+      },
+      fetchFn,
+    });
+
+    await expect(
+      manager.archivePost("https://www.instagram.com/p/C_abc123/", "bad-raw")
+    ).resolves.toEqual({
+      ok: false,
+      error: "Invalid raw post payload.",
+    });
+    await expect(
+      manager.archivePost("https://www.instagram.com/p/C_abc123/", [])
+    ).resolves.toEqual({
+      ok: false,
+      error: "Invalid raw post payload.",
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const rawPayload = {
+      pk: "4035036114023448895",
+      mediaType: "image",
+      owner: { id: "123", username: "alice" },
+      media: [{ index: 0, mediaType: "image", imageUrl: "https://cdn.example.com/a.jpg" }],
+    };
+
+    const urlPromise = manager.archivePost("https://www.instagram.com/p/C_abc123/");
+    const rawPromise = manager.archivePost("https://www.instagram.com/p/C_abc123/", rawPayload);
+    await vi.waitFor(() => {
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+    });
+
+    const rawCallInit = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[1][1] as RequestInit;
+    expect(rawCallInit.body).toBe(
+      JSON.stringify({
+        url: "https://www.instagram.com/p/C_abc123/",
+        raw: rawPayload,
+      })
+    );
+
+    resolveUrlFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 200));
+    resolveRawFetch(jsonResponse({ id: "4035036114023448895", user: { username: "alice" } }, 201));
+
+    await expect(urlPromise).resolves.toMatchObject({ ok: true, created: false });
+    await expect(rawPromise).resolves.toMatchObject({ ok: true, created: true });
+  });
 });

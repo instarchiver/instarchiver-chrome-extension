@@ -432,4 +432,49 @@ describe("console metadata logging", () => {
     ]);
     expect(warnSpy).toHaveBeenCalledWith("Error:", "Failed");
   });
+
+  it("falls back pk to shortcodeToMediaId when pk and id are missing and logs archive results", async () => {
+    const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const groupEndSpy = vi.spyOn(console, "groupEnd").mockImplementation(() => {});
+
+    const { normalizeInstagramMediaItem, logInstagramArchiveV2Result } = await import(
+      "@/lib/instagram/metadata"
+    );
+
+    const metadata = normalizeInstagramMediaItem(
+      {
+        code: "Df_U_eYPYE_",
+        media_type: 1,
+        user: { username: "kten001" },
+        image_versions2: {
+          candidates: [{ url: "https://cdn.example.com/photo.jpg", width: 1080, height: 1440 }],
+        },
+      },
+      { url: "https://www.instagram.com/p/Df_U_eYPYE_/", source: "html_ssr_json" }
+    );
+    expect(metadata.pk).toBe("4035036114023448895");
+
+    logInstagramArchiveV2Result("https://www.instagram.com/p/Df_U_eYPYE_/", {
+      ok: true,
+      created: true,
+      post: {
+        id: "4035036114023448895",
+        username: "kten001",
+        postUrl: "http://localhost:3000/posts/4035036114023448895",
+      },
+    });
+    expect(groupSpy).toHaveBeenCalledWith(
+      "[Instarchiver v2] Archive response - https://www.instagram.com/p/Df_U_eYPYE_/"
+    );
+    expect(logSpy).toHaveBeenCalledWith("Created:", true);
+    expect(groupEndSpy).toHaveBeenCalledTimes(1);
+
+    logInstagramArchiveV2Result("https://www.instagram.com/p/BAD/", undefined);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Response:",
+      "No response from background service"
+    );
+  });
 });

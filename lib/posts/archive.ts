@@ -30,7 +30,7 @@ interface RawPostResponse {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function extractDetail(body: unknown): string | undefined {
@@ -49,6 +49,35 @@ function extractFieldError(body: unknown, field: string): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function extractNestedError(value: unknown, prefix = ""): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed) {
+      return prefix ? `${prefix}: ${trimmed}` : trimmed;
+    }
+    return undefined;
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractNestedError(item, prefix);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  if (isRecord(value)) {
+    for (const [key, nested] of Object.entries(value)) {
+      const nextPrefix =
+        key === "non_field_errors" ? prefix : prefix ? `${prefix}.${key}` : key;
+      const found = extractNestedError(nested, nextPrefix);
+      if (found) return found;
+    }
+  }
+
+  return undefined;
+}
+
 function parseRetryAfterSeconds(raw: string | null | undefined): number | undefined {
   if (!raw) return undefined;
   const parsed = Number.parseInt(raw.trim(), 10);
@@ -59,14 +88,22 @@ export async function archivePostRequest(
   apiClient: ReturnType<typeof createApiClient>,
   canonicalUrl: string,
   siteUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  raw?: Record<string, unknown>
 ): Promise<{ created: boolean; post: ArchivedPostSummary }> {
+  let body: string;
+  try {
+    body = JSON.stringify(raw !== undefined ? { url: canonicalUrl, raw } : { url: canonicalUrl });
+  } catch {
+    throw new ApiError(400, "/instagram/posts/", { raw: ["Invalid raw post payload."] });
+  }
+
   const { status, data } = await apiClient.fetchJsonWithStatus<RawPostResponse>(
     "/instagram/posts/",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: canonicalUrl }),
+      body,
       timeoutMs: POST_ARCHIVE_TIMEOUT_MS,
       signal,
     }
@@ -93,7 +130,10 @@ export async function archivePostRequest(
   };
 }
 
-export function mapArchiveError(error: unknown): Exclude<ArchivePostResponse, { ok: true }> {
+export function mapArchiveError(
+  error: unknown,
+  hasRaw = false
+): Exclude<ArchivePostResponse, { ok: true }> {
   if (error instanceof AuthExpiredError) {
     return {
       ok: false,
@@ -113,10 +153,39 @@ export function mapArchiveError(error: unknown): Exclude<ArchivePostResponse, { 
     const detail = extractDetail(error.body);
 
     if (error.status === 400) {
+      if (detail) {
+        return hasRaw
+          ? { ok: false, error: detail }
+          : { ok: false, code: "INVALID_URL", error: detail };
+      }
+
+      const urlError = extractFieldError(error.body, "url");
+      if (urlError) {
+        return { ok: false, code: "INVALID_URL", error: urlError };
+      }
+
+      if (isRecord(error.body) && "raw" in error.body) {
+        return {
+          ok: false,
+          error: extractNestedError(error.body.raw) ?? "Invalid raw post payload.",
+        };
+      }
+
+      const nonFieldError = extractNestedError(
+        isRecord(error.body) ? error.body.non_field_errors : error.body
+      );
+      if (nonFieldError) {
+        return { ok: false, error: nonFieldError };
+      }
+
+      if (hasRaw) {
+        return { ok: false, error: "Invalid raw post payload." };
+      }
+
       return {
         ok: false,
         code: "INVALID_URL",
-        error: detail ?? extractFieldError(error.body, "url") ?? "Enter a valid Instagram post or reel URL.",
+        error: "Enter a valid Instagram post or reel URL.",
       };
     }
 

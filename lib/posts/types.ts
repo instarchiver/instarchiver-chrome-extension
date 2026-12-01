@@ -1,6 +1,7 @@
 export type PostArchiveMessage = {
   type: "POST_ARCHIVE";
   url: unknown;
+  raw?: unknown;
 };
 
 export interface ArchivedPostSummary {

@@ -10,6 +10,7 @@ import type { AuthStatus } from "@/lib/auth/types";
 import { clampHoverPosition, resolveHoveredPost } from "@/lib/instagram/hover";
 import {
   fetchInstagramPostMetadata,
+  logInstagramArchiveV2Result,
   logInstagramMetadataFailure,
   logInstagramPostMetadata,
 } from "@/lib/instagram/metadata";
@@ -54,19 +55,58 @@ export default defineContentScript({
           type: "POST_ARCHIVE",
           url: canonicalUrl,
         }) as Promise<ArchivePostResponse | undefined>,
-      inspectPostV2: async (canonicalUrl) => {
+      inspectPostV2: async (canonicalUrl, { isStale }) => {
         const result = await fetchInstagramPostMetadata(canonicalUrl, {
           origin: window.location.origin,
           currentPageUrl: window.location.href,
           cookie: document.cookie,
           doc: document,
         });
-        if (result.ok) {
-          logInstagramPostMetadata(result.metadata);
-          return { ok: true, metadata: result.metadata };
+        if (!result.ok) {
+          logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
+          return { ok: false, error: result.error };
         }
-        logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
-        return { ok: false, error: result.error };
+
+        logInstagramPostMetadata(result.metadata);
+
+        if (ctx.isInvalid || isStale()) {
+          return { ok: false, error: "Session changed." };
+        }
+
+        const { raw: _instagramRaw, ...rawPayload } = result.metadata;
+        let response: ArchivePostResponse | undefined;
+        try {
+          response = (await browser.runtime.sendMessage({
+            type: "POST_ARCHIVE",
+            url: canonicalUrl,
+            raw: rawPayload,
+          })) as ArchivePostResponse | undefined;
+        } catch {
+          const reloadError: ArchivePostResponse = {
+            ok: false,
+            error: "Extension was reloaded. Refresh the page and try again.",
+          };
+          logInstagramArchiveV2Result(canonicalUrl, reloadError);
+          return { ok: false, error: reloadError.error };
+        }
+
+        logInstagramArchiveV2Result(canonicalUrl, response);
+
+        if (!response) {
+          return {
+            ok: false,
+            error: "Could not reach Instarchiver background service.",
+          };
+        }
+        if (!response.ok) {
+          return { ok: false, code: response.code, error: response.error };
+        }
+        return {
+          ok: true,
+          metadata: result.metadata,
+          created: response.created,
+          post: response.post,
+        };
       },
       onVisibilityChange: () => {
         void reconcileUi();

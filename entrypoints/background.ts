@@ -46,7 +46,7 @@ export default defineBackground(() => {
         if (!isAuthorizedArchiveSender(sender, browser.runtime.id)) {
           return { ok: false, error: "Unauthorized sender." };
         }
-        return sessionManager.archivePost(message.url);
+        return sessionManager.archivePost(message.url, message.raw);
       }
 
       if (message.type === "AUTH_GET_STATUS") {

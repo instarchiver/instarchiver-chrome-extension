@@ -1,3 +1,4 @@
+import type { ArchivePostResponse } from "../posts/types";
 import {
   ALLOWED_INSTAGRAM_ORIGINS,
   extractInstagramShortcode,
@@ -652,16 +653,22 @@ export function normalizeInstagramMediaItem(
     primaryMedia?.height ??
     null;
 
+  const shortcode =
+    asString(rawItem.code) ??
+    asString(rawItem.shortcode) ??
+    extractInstagramShortcode(context.url);
+  const pk =
+    asString(rawItem.pk) ??
+    asString(rawItem.id) ??
+    (shortcode ? shortcodeToMediaId(shortcode) : null);
+
   return {
     source: context.source,
     fetchedAt: context.fetchedAt ?? new Date().toISOString(),
     url: context.url,
     id: asString(rawItem.id),
-    pk: asString(rawItem.pk) ?? asString(rawItem.id),
-    shortcode:
-      asString(rawItem.code) ??
-      asString(rawItem.shortcode) ??
-      extractInstagramShortcode(context.url),
+    pk,
+    shortcode,
     mediaType: resolvePostMediaType(rawItem, media),
     productType: asString(rawItem.product_type),
     isPrivateAccount: owner?.isPrivate ?? null,
@@ -1009,5 +1016,22 @@ export function logInstagramMetadataFailure(
   console.group(`[Instarchiver v2] Failed to fetch metadata - ${url}`);
   console.warn("Error:", error);
   console.log("Strategy attempts:", attempts);
+  console.groupEnd();
+}
+
+export function logInstagramArchiveV2Result(
+  url: string,
+  response: ArchivePostResponse | undefined
+): void {
+  if (response?.ok) {
+    console.group(`[Instarchiver v2] Archive response - ${url}`);
+    console.log("Created:", response.created);
+    console.log("Post:", response.post);
+    console.groupEnd();
+    return;
+  }
+
+  console.group(`[Instarchiver v2] Archive failed - ${url}`);
+  console.warn("Response:", response ?? "No response from background service");
   console.groupEnd();
 }

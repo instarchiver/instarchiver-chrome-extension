@@ -80,6 +80,61 @@ describe("archivePostRequest", () => {
     expect(POST_ARCHIVE_TIMEOUT_MS).toBe(65_000);
   });
 
+  it("sends optional raw payload alongside canonical URL and rejects circular objects", async () => {
+    const rawPayload = {
+      pk: "4035036114023448895",
+      mediaType: "image",
+      owner: { id: "123", username: "alice" },
+      media: [{ index: 0, mediaType: "image", imageUrl: "https://cdn.example.com/a.jpg" }],
+    };
+
+    const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.body).toBe(
+        JSON.stringify({
+          url: "https://www.instagram.com/p/Df_U_eYPYE_/",
+          raw: rawPayload,
+        })
+      );
+      return jsonResponse(
+        { id: "4035036114023448895", user: { username: "alice" } },
+        201
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await archivePostRequest(
+      buildClient(fetchFn),
+      "https://www.instagram.com/p/Df_U_eYPYE_/",
+      "http://localhost:3000",
+      undefined,
+      rawPayload
+    );
+    expect(result).toEqual({
+      created: true,
+      post: {
+        id: "4035036114023448895",
+        username: "alice",
+        postUrl: "http://localhost:3000/posts/4035036114023448895",
+      },
+    });
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const uncalledFetch = vi.fn() as unknown as typeof fetch;
+    await expect(
+      archivePostRequest(
+        buildClient(uncalledFetch),
+        "https://www.instagram.com/p/Df_U_eYPYE_/",
+        "http://localhost:3000",
+        undefined,
+        circular
+      )
+    ).rejects.toMatchObject({
+      status: 400,
+      body: { raw: ["Invalid raw post payload."] },
+    });
+    expect(uncalledFetch).not.toHaveBeenCalled();
+  });
+
   it("rejects dot-segment or whitespace post IDs", async () => {
     for (const badId of ["..", "   ", "bad/id", ""]) {
       const fetchFn = vi.fn(async () => jsonResponse({ id: badId }, 201)) as unknown as typeof fetch;
@@ -112,6 +167,44 @@ describe("mapArchiveError", () => {
       ok: false,
       code: "INVALID_URL",
       error: "Only Instagram post and reel URLs are supported.",
+    });
+
+    expect(
+      mapArchiveError(
+        new ApiError(400, "/instagram/posts/", {
+          raw: { media: { "0": { videoUrl: ["This field is required."] } } },
+        })
+      )
+    ).toEqual({
+      ok: false,
+      error: "media.0.videoUrl: This field is required.",
+    });
+
+    expect(
+      mapArchiveError(
+        new ApiError(400, "/instagram/posts/", {
+          raw: { media: { "0": { non_field_errors: ["Bad media"] } } },
+        })
+      )
+    ).toEqual({
+      ok: false,
+      error: "media.0: Bad media",
+    });
+
+    expect(
+      mapArchiveError(
+        new ApiError(400, "/instagram/posts/", ["Provide at least one of url or raw."])
+      )
+    ).toEqual({
+      ok: false,
+      error: "Provide at least one of url or raw.",
+    });
+
+    expect(
+      mapArchiveError(new ApiError(400, "/instagram/posts/", undefined), true)
+    ).toEqual({
+      ok: false,
+      error: "Invalid raw post payload.",
     });
 
     expect(
@@ -364,6 +457,131 @@ describe("createInstagramArchiveStore", () => {
     store.syncAuthStatus({ authenticated: false, userId: null });
     expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
     expect(store.getSnapshot().hoverV2State).toEqual({ status: "idle" });
+    store.dispose();
+  });
+
+  it("stores v2 archive summary, surfaces SESSION_EXPIRED after clearSession, and guards stale switches", async () => {
+    const sampleMetadata = {
+      source: "api_v1_media_info" as const,
+      fetchedAt: "2026-11-30T08:00:00.000Z",
+      url: "https://www.instagram.com/p/PRIV123/",
+      id: "123_1",
+      pk: "123",
+      shortcode: "PRIV123",
+      mediaType: "image" as const,
+      productType: "feed",
+      isPrivateAccount: true,
+      takenAt: 1_700_000_000,
+      takenAtIso: "2023-11-14T22:13:20.000Z",
+      caption: null,
+      accessibilityCaption: null,
+      owner: null,
+      coauthors: [],
+      metrics: {
+        likeCount: null,
+        commentCount: null,
+        playCount: null,
+        viewCount: null,
+        reshareCount: null,
+      },
+      dimensions: { width: null, height: null },
+      location: null,
+      music: null,
+      taggedUsers: [],
+      media: [],
+      raw: {},
+    };
+
+    const postSummary = {
+      id: "123",
+      username: "alice",
+      postUrl: "http://localhost:3000/posts/123",
+    };
+
+    let resolveSwitchOld!: (res: { ok: true; metadata: typeof sampleMetadata }) => void;
+    let resolveSwitchNew!: (res: {
+      ok: true;
+      metadata: typeof sampleMetadata;
+      created: boolean;
+      post: typeof postSummary;
+    }) => void;
+    let oldContextIsStale: (() => boolean) | undefined;
+
+    const inspectPostV2 = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        metadata: sampleMetadata,
+        created: true,
+        post: postSummary,
+      })
+      .mockImplementationOnce(async () => {
+        store.syncAuthStatus({ authenticated: false, userId: null });
+        return { ok: false as const, code: "SESSION_EXPIRED" as const, error: "Expired" };
+      })
+      .mockImplementationOnce(async (_url, ctx) => {
+        oldContextIsStale = ctx.isStale;
+        return new Promise((resolve) => {
+          resolveSwitchOld = resolve;
+        });
+      })
+      .mockImplementationOnce(
+        async () =>
+          new Promise((resolve) => {
+            resolveSwitchNew = resolve;
+          })
+      );
+
+    const store = createInstagramArchiveStore({
+      sendArchiveMessage: vi.fn(),
+      inspectPostV2,
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl("https://www.instagram.com/p/PRIV123/");
+    await store.inspectUrlV2("https://www.instagram.com/p/PRIV123/");
+    expect(store.getSnapshot().v2State).toEqual({
+      status: "success",
+      metadata: sampleMetadata,
+      created: true,
+      post: postSummary,
+    });
+
+    // SESSION_EXPIRED race: auth status clears before inspectPostV2 returns.
+    await store.inspectUrlV2("https://www.instagram.com/p/EXPIRED/");
+    expect(store.getSnapshot().sessionExpiredNotice).toBe(
+      "Session expired. Open Instarchiver to sign in again."
+    );
+
+    // Account switch mid-flight marks the old request stale without breaking the new user's lock.
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    const oldPromise = store.inspectUrlV2("https://www.instagram.com/p/RACE/");
+    store.syncAuthStatus({ authenticated: true, userId: 99 });
+    expect(oldContextIsStale?.()).toBe(true);
+
+    const newPromise = store.inspectUrlV2("https://www.instagram.com/p/RACE/");
+    resolveSwitchOld({ ok: true, metadata: sampleMetadata });
+    await oldPromise;
+    expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
+
+    // New user's in-flight lock is still intact until its own promise resolves.
+    await store.inspectUrlV2("https://www.instagram.com/p/RACE/");
+    expect(inspectPostV2).toHaveBeenCalledTimes(4);
+
+    resolveSwitchNew({
+      ok: true,
+      metadata: sampleMetadata,
+      created: false,
+      post: postSummary,
+    });
+    await newPromise;
+    store.setCurrentUrl("https://www.instagram.com/p/RACE/");
+    expect(store.getSnapshot().v2State).toEqual({
+      status: "success",
+      metadata: sampleMetadata,
+      created: false,
+      post: postSummary,
+    });
     store.dispose();
   });
 });

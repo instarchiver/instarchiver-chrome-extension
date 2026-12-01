@@ -5,11 +5,10 @@ import {
   ArrowSquareOut,
   CheckCircle,
   CircleNotch,
-  Code,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import type { InstagramArchiveStore, UrlArchiveState, UrlV2State } from "./store";
+import type { InstagramArchiveStore, UrlV2State } from "./store";
 
 const BASE_PILL =
   "inline-flex items-center rounded-full border font-medium shadow-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
@@ -50,113 +49,59 @@ function ErrorAlertCard({
 
 function ArchivePill({
   url,
-  urlState,
-  v2State,
+  state,
   store,
   compact = false,
 }: {
   url: string;
-  urlState: UrlArchiveState;
-  v2State: UrlV2State;
+  state: UrlV2State;
   store: InstagramArchiveStore;
   compact?: boolean;
 }) {
   const heightClass = compact
     ? "h-[34px] gap-[6px] px-[12px] text-[12px]"
     : "h-[40px] gap-[8px] px-[14px] text-[13px]";
-  const v2HeightClass = compact
-    ? "h-[34px] px-[10px] text-[12px]"
-    : "h-[40px] px-[12px] text-[13px]";
   const iconSize = compact ? 14 : 16;
-  const v2Title =
-    v2State.status === "success" && v2State.post
-      ? `${v2State.created ? "Archived" : "Already archived"} (#${v2State.post.id}) — click to re-log and send raw payload (v2)`
-      : "Log post metadata to Console and send raw payload to backend (v2)";
+  const archive = () => void store.inspectUrlV2(url);
 
   return (
     <>
-      {urlState.status === "error" && (
+      {state.status === "error" && (
         <ErrorAlertCard
-          error={urlState.error}
-          onDismiss={() => store.clearUrlError(url)}
+          error={state.error}
+          onDismiss={() => store.clearV2Error(url)}
           dismissLabel="Dismiss archive error"
         />
       )}
 
-      {v2State.status === "error" && (
-        <ErrorAlertCard
-          error={v2State.error}
-          onDismiss={() => store.clearV2Error(url)}
-          dismissLabel="Dismiss v2 error"
-        />
-      )}
-
-      <div className="flex items-center gap-[6px]">
-        {urlState.status === "success" ? (
-          <div className={`${BASE_PILL} ${heightClass} border-border bg-card text-foreground`}>
-            <CheckCircle
-              size={iconSize}
-              weight="fill"
-              className="shrink-0 text-success"
-              aria-hidden="true"
-            />
-            <span>{urlState.created ? "Archived" : "Already archived"}</span>
-            <a
-              href={urlState.post.postUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-[4px] rounded-md px-[6px] py-[2px] text-xs font-semibold text-accent hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-            >
-              <span>View</span>
-              <ArrowSquareOut size={13} aria-hidden="true" />
-            </a>
-          </div>
-        ) : urlState.status === "error" ? (
-          <button
-            type="button"
-            onClick={() => void store.archiveUrl(url)}
-            className={`${BASE_PILL} ${heightClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90`}
+      {state.status === "success" && state.post ? (
+        <div className={`${BASE_PILL} ${heightClass} border-border bg-card text-foreground`}>
+          <CheckCircle
+            size={iconSize}
+            weight="fill"
+            className="shrink-0 text-success"
+            aria-hidden="true"
+          />
+          <span>{state.created ? "Archived" : "Already archived"}</span>
+          <a
+            href={state.post.postUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-[4px] rounded-md px-[6px] py-[2px] text-xs font-semibold text-accent hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
           >
-            <ArrowClockwise size={iconSize} weight="bold" aria-hidden="true" />
-            <span>Retry</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void store.archiveUrl(url)}
-            disabled={urlState.status === "loading"}
-            aria-busy={urlState.status === "loading"}
-            className={`${BASE_PILL} ${heightClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90 disabled:cursor-wait disabled:opacity-80`}
-          >
-            {urlState.status === "loading" ? (
-              <>
-                <CircleNotch
-                  size={iconSize}
-                  weight="bold"
-                  className="animate-spin motion-reduce:animate-none"
-                  aria-hidden="true"
-                />
-                <span>Archiving...</span>
-              </>
-            ) : (
-              <>
-                <Archive size={iconSize} weight="bold" aria-hidden="true" />
-                <span>{compact ? "Archive" : "Archive post"}</span>
-              </>
-            )}
-          </button>
-        )}
-
+            <span>View</span>
+            <ArrowSquareOut size={13} aria-hidden="true" />
+          </a>
+        </div>
+      ) : (
         <button
           type="button"
-          onClick={() => void store.inspectUrlV2(url)}
-          disabled={v2State.status === "loading"}
-          aria-busy={v2State.status === "loading"}
-          aria-label="Archive post raw metadata v2"
-          title={v2Title}
-          className={`${BASE_PILL} ${v2HeightClass} gap-[6px] cursor-pointer border-border bg-card text-foreground hover:bg-muted disabled:cursor-wait disabled:opacity-80`}
+          onClick={archive}
+          disabled={state.status === "loading"}
+          aria-busy={state.status === "loading"}
+          className={`${BASE_PILL} ${heightClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90 disabled:cursor-wait disabled:opacity-80`}
         >
-          {v2State.status === "loading" ? (
+          {state.status === "loading" ? (
             <>
               <CircleNotch
                 size={iconSize}
@@ -164,36 +109,21 @@ function ArchivePill({
                 className="animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
-              <span>v2...</span>
+              <span>Archiving...</span>
             </>
-          ) : v2State.status === "success" ? (
+          ) : state.status === "error" ? (
             <>
-              <CheckCircle
-                size={iconSize}
-                weight="fill"
-                className="shrink-0 text-success"
-                aria-hidden="true"
-              />
-              <span>v2</span>
-            </>
-          ) : v2State.status === "error" ? (
-            <>
-              <WarningCircle
-                size={iconSize}
-                weight="bold"
-                className="shrink-0 text-destructive"
-                aria-hidden="true"
-              />
-              <span>v2</span>
+              <ArrowClockwise size={iconSize} weight="bold" aria-hidden="true" />
+              <span>Retry</span>
             </>
           ) : (
             <>
-              <Code size={iconSize} weight="bold" aria-hidden="true" />
-              <span>v2</span>
+              <Archive size={iconSize} weight="bold" aria-hidden="true" />
+              <span>{compact ? "Archive" : "Archive post"}</span>
             </>
           )}
         </button>
-      </div>
+      )}
     </>
   );
 }
@@ -201,10 +131,8 @@ function ArchivePill({
 export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
   const {
     currentUrl,
-    urlState,
     v2State,
     hoverTarget,
-    hoverUrlState,
     hoverV2State,
     sessionExpiredNotice,
   } = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -243,8 +171,7 @@ export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
         >
           <ArchivePill
             url={hoverTarget.url}
-            urlState={hoverUrlState}
-            v2State={hoverV2State}
+            state={hoverV2State}
             store={store}
             compact
           />
@@ -255,8 +182,7 @@ export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
         <div className="fixed right-[20px] bottom-[84px] z-[2147483647] flex flex-col items-end gap-[8px]">
           <ArchivePill
             url={currentUrl}
-            urlState={urlState}
-            v2State={v2State}
+            state={v2State}
             store={store}
           />
         </div>

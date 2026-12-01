@@ -50,11 +50,6 @@ export default defineContentScript({
     let positionRafId: number | null = null;
 
     const store = createInstagramArchiveStore({
-      sendArchiveMessage: (canonicalUrl) =>
-        browser.runtime.sendMessage({
-          type: "POST_ARCHIVE",
-          url: canonicalUrl,
-        }) as Promise<ArchivePostResponse | undefined>,
       inspectPostV2: async (canonicalUrl, { isStale }) => {
         const result = await fetchInstagramPostMetadata(canonicalUrl, {
           origin: window.location.origin,

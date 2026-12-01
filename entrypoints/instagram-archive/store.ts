@@ -1,17 +1,7 @@
 import type { AuthStatus } from "@/lib/auth/types";
 import type { HoverPostTarget } from "@/lib/instagram/hover";
 import type { InstagramPostMetadata } from "@/lib/instagram/metadata";
-import type {
-  ArchivedPostSummary,
-  ArchivePostErrorCode,
-  ArchivePostResponse,
-} from "@/lib/posts/types";
-
-export type UrlArchiveState =
-  | { status: "idle" }
-  | { status: "loading" }
-  | { status: "success"; created: boolean; post: ArchivedPostSummary }
-  | { status: "error"; error: string };
+import type { ArchivedPostSummary, ArchivePostErrorCode } from "@/lib/posts/types";
 
 export type UrlV2State =
   | { status: "idle" }
@@ -39,10 +29,8 @@ export interface V2InspectContext {
 
 export interface ArchiveOverlaySnapshot {
   currentUrl: string | null;
-  urlState: UrlArchiveState;
   v2State: UrlV2State;
   hoverTarget: HoverPostTarget | null;
-  hoverUrlState: UrlArchiveState;
   hoverV2State: UrlV2State;
   sessionExpiredNotice: string | null;
 }
@@ -50,12 +38,10 @@ export interface ArchiveOverlaySnapshot {
 export const SESSION_EXPIRED_NOTICE_MS = 5_000;
 
 export function createInstagramArchiveStore({
-  sendArchiveMessage,
   inspectPostV2,
   onVisibilityChange,
 }: {
-  sendArchiveMessage: (canonicalUrl: string) => Promise<ArchivePostResponse | undefined>;
-  inspectPostV2?: (
+  inspectPostV2: (
     canonicalUrl: string,
     context: V2InspectContext
   ) => Promise<V2InspectResult>;
@@ -65,9 +51,7 @@ export function createInstagramArchiveStore({
   let hoverTarget: HoverPostTarget | null = null;
   let activeUserId: number | null = null;
   let authGeneration = 0;
-  let byUrl: Record<string, UrlArchiveState> = {};
   let v2ByUrl: Record<string, UrlV2State> = {};
-  const inFlightUrls = new Set<string>();
   const inFlightV2Urls = new Map<string, number>();
   let sessionExpiredNotice: string | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -75,10 +59,8 @@ export function createInstagramArchiveStore({
 
   let cachedSnapshot: ArchiveOverlaySnapshot = {
     currentUrl: null,
-    urlState: { status: "idle" },
     v2State: { status: "idle" },
     hoverTarget: null,
-    hoverUrlState: { status: "idle" },
     hoverV2State: { status: "idle" },
     sessionExpiredNotice: null,
   };
@@ -86,12 +68,8 @@ export function createInstagramArchiveStore({
   function rebuildSnapshot() {
     cachedSnapshot = {
       currentUrl,
-      urlState: currentUrl ? (byUrl[currentUrl] ?? { status: "idle" }) : { status: "idle" },
       v2State: currentUrl ? (v2ByUrl[currentUrl] ?? { status: "idle" }) : { status: "idle" },
       hoverTarget,
-      hoverUrlState: hoverTarget
-        ? (byUrl[hoverTarget.url] ?? { status: "idle" })
-        : { status: "idle" },
       hoverV2State: hoverTarget
         ? (v2ByUrl[hoverTarget.url] ?? { status: "idle" })
         : { status: "idle" },
@@ -157,9 +135,7 @@ export function createInstagramArchiveStore({
   function syncAuthStatus(status: AuthStatus) {
     if (!status.authenticated || status.userId !== activeUserId) {
       authGeneration += 1;
-      byUrl = {};
       v2ByUrl = {};
-      inFlightUrls.clear();
       inFlightV2Urls.clear();
       hoverTarget = null;
     }
@@ -171,76 +147,10 @@ export function createInstagramArchiveStore({
     notify();
   }
 
-  function clearUrlError(url: string) {
-    if (byUrl[url]?.status === "error") {
-      byUrl = { ...byUrl, [url]: { status: "idle" } };
-      notify();
-    }
-  }
-
   function clearV2Error(url: string) {
     if (v2ByUrl[url]?.status === "error") {
       v2ByUrl = { ...v2ByUrl, [url]: { status: "idle" } };
       notify();
-    }
-  }
-
-  async function archiveUrl(url: string) {
-    if (inFlightUrls.has(url)) return;
-
-    const requestUserId = activeUserId;
-    inFlightUrls.add(url);
-    byUrl = { ...byUrl, [url]: { status: "loading" } };
-    notify();
-
-    try {
-      const response = await sendArchiveMessage(url);
-      // Ignore stale responses if the user logged out or switched accounts mid-request.
-      if (activeUserId !== requestUserId) {
-        return;
-      }
-
-      if (!response) {
-        byUrl = {
-          ...byUrl,
-          [url]: { status: "error", error: "Could not reach Instarchiver background service." },
-        };
-        notify();
-        return;
-      }
-
-      if (response.ok) {
-        byUrl = {
-          ...byUrl,
-          [url]: { status: "success", created: response.created, post: response.post },
-        };
-        notify();
-        return;
-      }
-
-      if (response.code === "SESSION_EXPIRED") {
-        byUrl = { ...byUrl, [url]: { status: "idle" } };
-        showSessionExpiredNotice("Session expired. Open Instarchiver to sign in again.");
-        return;
-      }
-
-      byUrl = {
-        ...byUrl,
-        [url]: { status: "error", error: response.error },
-      };
-      notify();
-    } catch {
-      if (activeUserId !== requestUserId) return;
-      byUrl = {
-        ...byUrl,
-        [url]: {
-          status: "error",
-          error: "Extension was reloaded. Refresh the page and try again.",
-        },
-      };
-      notify();
-    } finally {
-      inFlightUrls.delete(url);
     }
   }
 
@@ -254,9 +164,7 @@ export function createInstagramArchiveStore({
     notify();
 
     try {
-      const result = inspectPostV2
-        ? await inspectPostV2(url, { isStale: () => authGeneration !== requestGen })
-        : ({ ok: false, error: "Metadata inspector is unavailable." } satisfies V2InspectResult);
+      const result = await inspectPostV2(url, { isStale: () => authGeneration !== requestGen });
 
       if (!result.ok && result.code === "SESSION_EXPIRED") {
         if (
@@ -330,10 +238,8 @@ export function createInstagramArchiveStore({
     setCurrentUrl,
     setHoverTarget,
     syncAuthStatus,
-    clearUrlError,
     clearV2Error,
     dismissSessionExpiredNotice,
-    archiveUrl,
     inspectUrlV2,
     dispose,
   };

@@ -8,7 +8,6 @@ import {
 } from "@/lib/posts/archive";
 import { createInstagramArchiveStore } from "@/entrypoints/instagram-archive/store";
 
-import type { ArchivePostResponse } from "@/lib/posts/types";
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -276,111 +275,7 @@ describe("isAuthorizedArchiveSender", () => {
 });
 
 describe("createInstagramArchiveStore", () => {
-  it("preserves per-URL archive state across modal close/reopen and clears on logout or user switch", async () => {
-    let resolveArchive!: (res: {
-      ok: true;
-      created: boolean;
-      post: { id: string; username: string; postUrl: string };
-    }) => void;
-
-    const store = createInstagramArchiveStore({
-      sendArchiveMessage: vi.fn(
-        () =>
-          new Promise<ArchivePostResponse>((resolve) => {
-            resolveArchive = resolve;
-          })
-      ),
-    });
-
-    store.syncAuthStatus({ authenticated: true, userId: 7 });
-    store.setCurrentUrl("https://www.instagram.com/p/ABC/");
-
-    const pendingPromise = store.archiveUrl("https://www.instagram.com/p/ABC/");
-    expect(store.getSnapshot().urlState).toEqual({ status: "loading" });
-
-    // Close modal (navigates to /), then finish request while unmounted.
-    store.setCurrentUrl(null);
-    resolveArchive({
-      ok: true,
-      created: true,
-      post: {
-        id: "123",
-        username: "alice",
-        postUrl: "https://instarchiver.net/posts/123",
-      },
-    });
-    await pendingPromise;
-
-    // Reopen the post URL: archived result is still present.
-    store.setCurrentUrl("https://www.instagram.com/p/ABC/");
-    expect(store.getSnapshot().urlState).toEqual({
-      status: "success",
-      created: true,
-      post: {
-        id: "123",
-        username: "alice",
-        postUrl: "https://instarchiver.net/posts/123",
-      },
-    });
-
-    // Hover state reads the same per-URL map and clears on logout.
-    store.setCurrentUrl(null);
-    store.setHoverTarget({ url: "https://www.instagram.com/p/ABC/", top: 20, left: 300 });
-    expect(store.getSnapshot().hoverUrlState).toEqual({
-      status: "success",
-      created: true,
-      post: {
-        id: "123",
-        username: "alice",
-        postUrl: "https://instarchiver.net/posts/123",
-      },
-    });
-
-    // Switch user -> clears cached state and hover target.
-    store.syncAuthStatus({ authenticated: true, userId: 99 });
-    expect(store.getSnapshot().urlState).toEqual({ status: "idle" });
-    expect(store.getSnapshot().hoverTarget).toBeNull();
-    store.dispose();
-  });
-
-  it("shows temporary notice on SESSION_EXPIRED and catches extension context invalidation", async () => {
-    vi.useFakeTimers();
-    const onVisibilityChange = vi.fn();
-
-    const store = createInstagramArchiveStore({
-      sendArchiveMessage: vi
-        .fn()
-        .mockResolvedValueOnce({
-          ok: false,
-          code: "SESSION_EXPIRED",
-          error: "Expired",
-        })
-        .mockRejectedValueOnce(new Error("Extension context invalidated")),
-      onVisibilityChange,
-    });
-
-    store.syncAuthStatus({ authenticated: true, userId: 7 });
-    store.setCurrentUrl("https://www.instagram.com/p/ABC/");
-
-    await store.archiveUrl("https://www.instagram.com/p/ABC/");
-    expect(store.getSnapshot().sessionExpiredNotice).toBe(
-      "Session expired. Open Instarchiver to sign in again."
-    );
-
-    vi.advanceTimersByTime(5_000);
-    expect(store.getSnapshot().sessionExpiredNotice).toBeNull();
-    expect(onVisibilityChange).toHaveBeenCalled();
-
-    await store.archiveUrl("https://www.instagram.com/p/DEF/");
-    store.setCurrentUrl("https://www.instagram.com/p/DEF/");
-    expect(store.getSnapshot().urlState).toEqual({
-      status: "error",
-      error: "Extension was reloaded. Refresh the page and try again.",
-    });
-    store.dispose();
-  });
-
-  it("manages v2 metadata inspection state independently of archive state", async () => {
+  it("manages v2 archive state per URL", async () => {
     const sampleMetadata = {
       source: "api_v1_media_info" as const,
       fetchedAt: "2026-11-29T12:00:00.000Z",
@@ -419,7 +314,6 @@ describe("createInstagramArchiveStore", () => {
       .mockResolvedValueOnce({ ok: true, metadata: sampleMetadata });
 
     const store = createInstagramArchiveStore({
-      sendArchiveMessage: vi.fn(),
       inspectPostV2,
     });
 
@@ -431,7 +325,6 @@ describe("createInstagramArchiveStore", () => {
       status: "error",
       error: "Instagram session required",
     });
-    expect(store.getSnapshot().urlState).toEqual({ status: "idle" });
 
     store.clearV2Error("https://www.instagram.com/p/PRIV123/");
     expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
@@ -533,7 +426,6 @@ describe("createInstagramArchiveStore", () => {
       );
 
     const store = createInstagramArchiveStore({
-      sendArchiveMessage: vi.fn(),
       inspectPostV2,
     });
 

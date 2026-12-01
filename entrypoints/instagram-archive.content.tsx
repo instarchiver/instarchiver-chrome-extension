@@ -7,17 +7,29 @@ import {
 } from "wxt/utils/content-script-ui/shadow-root";
 import { authStatusStorage } from "@/lib/auth/storage";
 import type { AuthStatus } from "@/lib/auth/types";
-import { clampHoverPosition, resolveHoveredPost } from "@/lib/instagram/hover";
+import {
+  clampHoverPosition,
+  collectPostLinks,
+  resolveHoveredPost,
+} from "@/lib/instagram/hover";
 import {
   fetchInstagramPostMetadata,
   logInstagramArchiveV2Result,
   logInstagramMetadataFailure,
   logInstagramPostMetadata,
+  type InstagramPostMetadata,
 } from "@/lib/instagram/metadata";
-import { normalizeInstagramPostUrl } from "@/lib/instagram/url";
+import { runProfileArchive } from "@/lib/instagram/profile";
+import {
+  extractInstagramProfileUsername,
+  normalizeInstagramPostUrl,
+} from "@/lib/instagram/url";
 import type { ArchivePostResponse } from "@/lib/posts/types";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
-import { createInstagramArchiveStore } from "./instagram-archive/store";
+import {
+  createInstagramArchiveStore,
+  type V2InspectResult,
+} from "./instagram-archive/store";
 import "./instagram-archive/style.css";
 
 interface NavigationLike {
@@ -38,6 +50,9 @@ export default defineContentScript({
   async main(ctx) {
     let authStatus: AuthStatus = { authenticated: false, userId: null };
     let currentPostUrl: string | null = normalizeInstagramPostUrl(window.location.href);
+    let currentProfileUsername: string | null = extractInstagramProfileUsername(
+      window.location.href
+    );
     let uiPromise: Promise<ShadowRootContentScriptUi<Root> | null> | null = null;
     let shadowHostRef: HTMLElement | null = null;
     let isMounted = false;
@@ -50,70 +65,100 @@ export default defineContentScript({
     let positionRafId: number | null = null;
 
     const store = createInstagramArchiveStore({
-      inspectPostV2: async (canonicalUrl, { isStale }) => {
-        const result = await fetchInstagramPostMetadata(canonicalUrl, {
-          origin: window.location.origin,
-          currentPageUrl: window.location.href,
-          cookie: document.cookie,
-          doc: document,
-        });
-        if (!result.ok) {
-          logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
-          return { ok: false, error: result.error };
-        }
-
-        logInstagramPostMetadata(result.metadata);
-
-        if (ctx.isInvalid || isStale()) {
-          return { ok: false, error: "Session changed." };
-        }
-
-        const { raw: _instagramRaw, ...rawPayload } = result.metadata;
-        let response: ArchivePostResponse | undefined;
-        try {
-          response = (await browser.runtime.sendMessage({
-            type: "POST_ARCHIVE",
-            url: canonicalUrl,
-            raw: rawPayload,
-          })) as ArchivePostResponse | undefined;
-        } catch {
-          const reloadError: ArchivePostResponse = {
-            ok: false,
-            error: "Extension was reloaded. Refresh the page and try again.",
-          };
-          logInstagramArchiveV2Result(canonicalUrl, reloadError);
-          return { ok: false, error: reloadError.error };
-        }
-
-        logInstagramArchiveV2Result(canonicalUrl, response);
-
-        if (!response) {
-          return {
-            ok: false,
-            error: "Could not reach Instarchiver background service.",
-          };
-        }
-        if (!response.ok) {
-          return { ok: false, code: response.code, error: response.error };
-        }
-        return {
-          ok: true,
-          metadata: result.metadata,
-          created: response.created,
-          post: response.post,
-        };
-      },
+      inspectPostV2: (canonicalUrl, { isStale }) => archivePostUrl(canonicalUrl, isStale),
+      archiveProfile: (_username, { signal, onProgress }) =>
+        runProfileArchive({
+          signal,
+          onProgress,
+          collectPostUrls: () => collectProfilePostLinks().map((link) => link.url),
+          scrollToBottom: () =>
+            window.scrollTo({ top: document.documentElement.scrollHeight }),
+          // Looked up again each time because Instagram re-renders grid tiles.
+          focusPost: (url) =>
+            collectProfilePostLinks()
+              .find((link) => link.url === url)
+              ?.element.scrollIntoView({ block: "center", behavior: "smooth" }),
+          archive: (url) => archivePostUrl(url, () => signal.aborted),
+        }),
       onVisibilityChange: () => {
         void reconcileUi();
       },
     });
     store.setCurrentUrl(currentPostUrl);
+    store.setProfileUsername(currentProfileUsername);
+
+    function collectProfilePostLinks() {
+      return collectPostLinks(document.querySelector("main") ?? document);
+    }
+
+    async function archivePostUrl(
+      canonicalUrl: string,
+      isStale: () => boolean
+    ): Promise<V2InspectResult> {
+      const result = await fetchInstagramPostMetadata(canonicalUrl, {
+        origin: window.location.origin,
+        currentPageUrl: window.location.href,
+        cookie: document.cookie,
+        doc: document,
+      });
+      if (!result.ok) {
+        logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
+        return { ok: false, error: result.error };
+      }
+
+      logInstagramPostMetadata(result.metadata);
+
+      if (ctx.isInvalid || isStale()) {
+        return { ok: false, error: "Session changed." };
+      }
+
+      const response = await sendArchive(canonicalUrl, result.metadata);
+      if (!response.ok) {
+        return { ok: false, code: response.code, error: response.error };
+      }
+      return {
+        ok: true,
+        metadata: result.metadata,
+        created: response.created,
+        post: response.post,
+      };
+    }
+
+    async function sendArchive(
+      canonicalUrl: string,
+      metadata: InstagramPostMetadata
+    ): Promise<ArchivePostResponse> {
+      const { raw: _instagramRaw, ...rawPayload } = metadata;
+      let response: ArchivePostResponse | undefined;
+      try {
+        response = (await browser.runtime.sendMessage({
+          type: "POST_ARCHIVE",
+          url: canonicalUrl,
+          raw: rawPayload,
+        })) as ArchivePostResponse | undefined;
+      } catch {
+        const reloadError: ArchivePostResponse = {
+          ok: false,
+          error: "Extension was reloaded. Refresh the page and try again.",
+        };
+        logInstagramArchiveV2Result(canonicalUrl, reloadError);
+        return reloadError;
+      }
+
+      logInstagramArchiveV2Result(canonicalUrl, response);
+      return (
+        response ?? { ok: false, error: "Could not reach Instarchiver background service." }
+      );
+    }
 
     function shouldMount(): boolean {
       const snapshot = store.getSnapshot();
       return (
         snapshot.sessionExpiredNotice !== null ||
-        (authStatus.authenticated && (currentPostUrl !== null || snapshot.hoverTarget !== null))
+        (authStatus.authenticated &&
+          (currentPostUrl !== null ||
+            currentProfileUsername !== null ||
+            snapshot.hoverTarget !== null))
       );
     }
 
@@ -277,10 +322,13 @@ export default defineContentScript({
 
     function handleUrlChange(rawUrl: string) {
       const nextPostUrl = normalizeInstagramPostUrl(rawUrl);
-      if (nextPostUrl === currentPostUrl) return;
+      const nextProfileUsername = extractInstagramProfileUsername(rawUrl);
+      if (nextPostUrl === currentPostUrl && nextProfileUsername === currentProfileUsername) return;
       currentPostUrl = nextPostUrl;
+      currentProfileUsername = nextProfileUsername;
       clearHoverTarget();
       store.setCurrentUrl(nextPostUrl);
+      store.setProfileUsername(nextProfileUsername);
       void reconcileUi();
     }
 

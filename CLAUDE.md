@@ -46,11 +46,13 @@ Storage (`lib/auth/storage.ts`): `local:auth.session` holds the tokens and user 
 
 ### Instagram content script
 
-`entrypoints/instagram-archive.content.tsx` mounts a shadow-root React UI (`ArchiveOverlay`) only when the user is signed in and either on a post page or hovering a post link in a feed or grid. The overlay is also shown while a session-expired notice is up. Hover detection and positioning live in `lib/instagram/hover.ts`. SPA navigation is tracked through the Navigation API's `currententrychange`, with WXT's `wxt:locationchange` as fallback.
+`entrypoints/instagram-archive.content.tsx` mounts a shadow-root React UI (`ArchiveOverlay`) only when the user is signed in and is on a post page, on a profile page, or hovering a post link in a feed or grid. The overlay is also shown while a session-expired notice is up. Hover detection and positioning live in `lib/instagram/hover.ts`. SPA navigation is tracked through the Navigation API's `currententrychange`, with WXT's `wxt:locationchange` as fallback.
 
 UI state lives in a small external store (`entrypoints/instagram-archive/store.ts`) that the overlay reads through `useSyncExternalStore`. It keeps separate state for the current page's post and the hovered post.
 
 Archiving happens in the content script first, then the background. The content script calls `fetchInstagramPostMetadata` (`lib/instagram/metadata.ts`) with the page's own origin and cookies. It tries, in order, the `/api/v1/media/{id}/info/` API (media id derived from the shortcode in `lib/instagram/url.ts`), the `?__a=1&__d=dis` JSON, script JSON already in the document, and JSON embedded in fetched HTML. The normalized metadata, minus its `raw` field, goes to the background as `POST_ARCHIVE { url, raw }`. The background POSTs it to `/instagram/posts/` (`lib/posts/archive.ts`) and maps API errors to `ArchivePostErrorCode` plus a user-facing message.
+
+On a profile root page (`/{username}/`, matched by `extractInstagramProfileUsername`), the overlay shows an "Archive all posts" button. `runProfileArchive` (`lib/instagram/profile.ts`) uses no profile or feed API. It reads post links from the grid with `collectPostLinks` (`lib/instagram/hover.ts`), scrolls each new post to the middle of the screen, archives it through the same path as a single post (`fetchInstagramPostMetadata`, then `POST_ARCHIVE`), and scrolls the window so Instagram loads more rows. It ends after a few scrolls turn up no new posts. It stops early on `SESSION_EXPIRED`, `RATE_LIMITED`, or five failed posts in a row. The store aborts it when the user presses Stop, leaves the profile (opening a post modal counts), or signs out.
 
 `lib/instagram/url.ts` is the single source for allowed Instagram hosts and for canonicalizing post URLs (`/p/`, `/reel/`, `/reels/`, `/tv/` and `/share/` links). Use `normalizeInstagramPostUrl` instead of parsing URLs by hand.
 

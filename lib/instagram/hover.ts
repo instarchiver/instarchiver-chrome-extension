@@ -47,6 +47,17 @@ function resolveAnchorUrl(anchor: AnchorLikeElement): string | null {
   }
 }
 
+export function collectPostLinks(
+  root: Pick<ParentNode, "querySelectorAll">
+): Array<{ url: string; element: Element }> {
+  const links: Array<{ url: string; element: Element }> = [];
+  for (const anchor of Array.from(root.querySelectorAll("a[href]"))) {
+    const url = resolveAnchorUrl(anchor as AnchorLikeElement);
+    if (url) links.push({ url, element: anchor });
+  }
+  return links;
+}
+
 export function findMediaElement(
   root: Element,
   minWidth: number,

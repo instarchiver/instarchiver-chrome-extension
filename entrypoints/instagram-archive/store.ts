@@ -1,6 +1,7 @@
 import type { AuthStatus } from "@/lib/auth/types";
 import type { HoverPostTarget } from "@/lib/instagram/hover";
 import type { InstagramPostMetadata } from "@/lib/instagram/metadata";
+import type { ProfileArchiveCounts, ProfileArchiveResult } from "@/lib/instagram/profile";
 import type { ArchivedPostSummary, ArchivePostErrorCode } from "@/lib/posts/types";
 
 export type UrlV2State =
@@ -27,24 +28,50 @@ export interface V2InspectContext {
   isStale: () => boolean;
 }
 
+export type ProfileArchiveState =
+  | { status: "idle" }
+  | { status: "running"; counts: ProfileArchiveCounts }
+  | { status: "finished"; result: ProfileArchiveResult };
+
+export interface ProfileArchiveContext {
+  signal: AbortSignal;
+  onProgress: (counts: ProfileArchiveCounts) => void;
+}
+
 export interface ArchiveOverlaySnapshot {
   currentUrl: string | null;
   v2State: UrlV2State;
   hoverTarget: HoverPostTarget | null;
   hoverV2State: UrlV2State;
   sessionExpiredNotice: string | null;
+  profileUsername: string | null;
+  profileState: ProfileArchiveState;
 }
 
+const EMPTY_COUNTS: ProfileArchiveCounts = {
+  processed: 0,
+  total: null,
+  created: 0,
+  existing: 0,
+  failed: 0,
+};
+
 export const SESSION_EXPIRED_NOTICE_MS = 5_000;
+const SESSION_EXPIRED_MESSAGE = "Session expired. Open Instarchiver to sign in again.";
 
 export function createInstagramArchiveStore({
   inspectPostV2,
+  archiveProfile,
   onVisibilityChange,
 }: {
   inspectPostV2: (
     canonicalUrl: string,
     context: V2InspectContext
   ) => Promise<V2InspectResult>;
+  archiveProfile: (
+    username: string,
+    context: ProfileArchiveContext
+  ) => Promise<ProfileArchiveResult>;
   onVisibilityChange?: () => void;
 }) {
   let currentUrl: string | null = null;
@@ -55,6 +82,9 @@ export function createInstagramArchiveStore({
   const inFlightV2Urls = new Map<string, number>();
   let sessionExpiredNotice: string | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let profileUsername: string | null = null;
+  let profileState: ProfileArchiveState = { status: "idle" };
+  let profileController: AbortController | null = null;
   const listeners = new Set<() => void>();
 
   let cachedSnapshot: ArchiveOverlaySnapshot = {
@@ -63,6 +93,8 @@ export function createInstagramArchiveStore({
     hoverTarget: null,
     hoverV2State: { status: "idle" },
     sessionExpiredNotice: null,
+    profileUsername: null,
+    profileState: { status: "idle" },
   };
 
   function rebuildSnapshot() {
@@ -74,6 +106,8 @@ export function createInstagramArchiveStore({
         ? (v2ByUrl[hoverTarget.url] ?? { status: "idle" })
         : { status: "idle" },
       sessionExpiredNotice,
+      profileUsername,
+      profileState,
     };
   }
 
@@ -116,6 +150,71 @@ export function createInstagramArchiveStore({
     notify();
   }
 
+  function cancelProfileArchive() {
+    profileController?.abort();
+    profileController = null;
+    profileState = { status: "idle" };
+  }
+
+  function setProfileUsername(nextUsername: string | null) {
+    if (profileUsername === nextUsername) return;
+    cancelProfileArchive();
+    profileUsername = nextUsername;
+    notify();
+  }
+
+  async function startProfileArchive() {
+    if (!profileUsername || profileController) return;
+
+    const controller = new AbortController();
+    profileController = controller;
+    let lastCounts = EMPTY_COUNTS;
+    profileState = { status: "running", counts: lastCounts };
+    notify();
+
+    let result: ProfileArchiveResult;
+    try {
+      result = await archiveProfile(profileUsername, {
+        signal: controller.signal,
+        onProgress: (counts) => {
+          if (profileController !== controller) return;
+          lastCounts = counts;
+          profileState = { status: "running", counts };
+          notify();
+        },
+      });
+    } catch {
+      result = { status: "error", counts: lastCounts, error: "Unexpected error while archiving profile." };
+    }
+
+    // Stop, navigation, logout or dispose already reset the state.
+    if (profileController !== controller) return;
+    profileController = null;
+
+    if (result.code === "SESSION_EXPIRED") {
+      profileState = { status: "idle" };
+      showSessionExpiredNotice(SESSION_EXPIRED_MESSAGE);
+      return;
+    }
+    profileState = { status: "finished", result };
+    notify();
+  }
+
+  function stopProfileArchive() {
+    if (!profileController || profileState.status !== "running") return;
+    const counts = profileState.counts;
+    profileController.abort();
+    profileController = null;
+    profileState = { status: "finished", result: { status: "stopped", counts } };
+    notify();
+  }
+
+  function dismissProfileResult() {
+    if (profileState.status !== "finished") return;
+    profileState = { status: "idle" };
+    notify();
+  }
+
   function setHoverTarget(nextTarget: HoverPostTarget | null) {
     if (
       hoverTarget?.url === nextTarget?.url &&
@@ -138,6 +237,7 @@ export function createInstagramArchiveStore({
       v2ByUrl = {};
       inFlightV2Urls.clear();
       hoverTarget = null;
+      cancelProfileArchive();
     }
     activeUserId = status.authenticated ? status.userId : null;
     if (status.authenticated && sessionExpiredNotice !== null) {
@@ -172,7 +272,7 @@ export function createInstagramArchiveStore({
           (requestUserId !== null && activeUserId === null)
         ) {
           v2ByUrl = { ...v2ByUrl, [url]: { status: "idle" } };
-          showSessionExpiredNotice("Session expired. Open Instarchiver to sign in again.");
+          showSessionExpiredNotice(SESSION_EXPIRED_MESSAGE);
         }
         return;
       }
@@ -229,6 +329,7 @@ export function createInstagramArchiveStore({
   function dispose() {
     authGeneration += 1;
     clearNoticeTimer();
+    cancelProfileArchive();
     listeners.clear();
   }
 
@@ -241,6 +342,10 @@ export function createInstagramArchiveStore({
     clearV2Error,
     dismissSessionExpiredNotice,
     inspectUrlV2,
+    setProfileUsername,
+    startProfileArchive,
+    stopProfileArchive,
+    dismissProfileResult,
     dispose,
   };
 }

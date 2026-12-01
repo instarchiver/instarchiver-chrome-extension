@@ -315,6 +315,7 @@ describe("createInstagramArchiveStore", () => {
 
     const store = createInstagramArchiveStore({
       inspectPostV2,
+      archiveProfile: vi.fn(),
     });
 
     store.syncAuthStatus({ authenticated: true, userId: 7 });
@@ -427,6 +428,7 @@ describe("createInstagramArchiveStore", () => {
 
     const store = createInstagramArchiveStore({
       inspectPostV2,
+      archiveProfile: vi.fn(),
     });
 
     store.syncAuthStatus({ authenticated: true, userId: 7 });

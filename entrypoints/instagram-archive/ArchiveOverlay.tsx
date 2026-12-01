@@ -5,10 +5,11 @@ import {
   ArrowSquareOut,
   CheckCircle,
   CircleNotch,
+  Stop,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import type { InstagramArchiveStore, UrlV2State } from "./store";
+import type { InstagramArchiveStore, ProfileArchiveState, UrlV2State } from "./store";
 
 const BASE_PILL =
   "inline-flex items-center rounded-full border font-medium shadow-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
@@ -128,6 +129,89 @@ function ArchivePill({
   );
 }
 
+function ProfileArchivePanel({
+  state,
+  store,
+}: {
+  state: ProfileArchiveState;
+  store: InstagramArchiveStore;
+}) {
+  const pillClass = `${BASE_PILL} h-[40px] gap-[8px] px-[14px] text-[13px]`;
+
+  if (state.status === "running") {
+    const { processed, total } = state.counts;
+    return (
+      <div role="status" className={`${pillClass} border-border bg-card text-foreground`}>
+        <CircleNotch
+          size={16}
+          weight="bold"
+          className="shrink-0 animate-spin text-accent motion-reduce:animate-none"
+          aria-hidden="true"
+        />
+        <span>
+          Archiving {processed}
+          {total !== null ? ` / ${total}` : ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => store.stopProfileArchive()}
+          className="inline-flex cursor-pointer items-center gap-[4px] rounded-md px-[6px] py-[2px] text-xs font-semibold text-destructive hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <Stop size={13} weight="fill" aria-hidden="true" />
+          <span>Stop</span>
+        </button>
+      </div>
+    );
+  }
+
+  if (state.status === "finished") {
+    const { result } = state;
+    const { created, existing, failed } = result.counts;
+    return (
+      <>
+        {result.error && (
+          <ErrorAlertCard
+            error={result.error}
+            onDismiss={() => store.dismissProfileResult()}
+            dismissLabel="Dismiss profile archive error"
+          />
+        )}
+        <div className={`${pillClass} border-border bg-card text-foreground`}>
+          <CheckCircle
+            size={16}
+            weight="fill"
+            className="shrink-0 text-success"
+            aria-hidden="true"
+          />
+          <span>
+            {result.status === "stopped" ? "Stopped: " : ""}
+            {created} new · {existing} already · {failed} failed
+          </span>
+          <button
+            type="button"
+            onClick={() => store.dismissProfileResult()}
+            aria-label="Dismiss profile archive summary"
+            className="inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void store.startProfileArchive()}
+      className={`${pillClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90`}
+    >
+      <Archive size={16} weight="bold" aria-hidden="true" />
+      <span>Archive all posts</span>
+    </button>
+  );
+}
+
 export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
   const {
     currentUrl,
@@ -135,6 +219,8 @@ export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
     hoverTarget,
     hoverV2State,
     sessionExpiredNotice,
+    profileUsername,
+    profileState,
   } = useSyncExternalStore(store.subscribe, store.getSnapshot);
 
   if (sessionExpiredNotice) {
@@ -185,6 +271,12 @@ export function ArchiveOverlay({ store }: { store: InstagramArchiveStore }) {
             state={v2State}
             store={store}
           />
+        </div>
+      )}
+
+      {!currentUrl && profileUsername && (
+        <div className="fixed right-[20px] bottom-[84px] z-[2147483647] flex flex-col items-end gap-[8px]">
+          <ProfileArchivePanel state={profileState} store={store} />
         </div>
       )}
     </>

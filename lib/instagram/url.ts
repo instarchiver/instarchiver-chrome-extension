@@ -132,6 +132,21 @@ export function normalizeInstagramPostUrl(rawUrl: unknown): string | null {
   return null;
 }
 
+export function extractInstagramProfileUsername(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!ALLOWED_INSTAGRAM_HOSTS.has(parsed.hostname.toLowerCase()) || parsed.port) {
+    return null;
+  }
+  const match = /^\/([^/]+)\/?$/.exec(parsed.pathname);
+  return match ? validateInstagramUsername(match[1]) : null;
+}
+
 export function isAllowedInstagramOrigin(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   try {

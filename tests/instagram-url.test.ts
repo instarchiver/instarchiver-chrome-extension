@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractInstagramProfileUsername,
   extractInstagramShortcode,
   isAllowedInstagramOrigin,
   normalizeInstagramPostUrl,
@@ -81,6 +82,19 @@ describe("validateInstagramUsername", () => {
     expect(validateInstagramUsername("alice..bob")).toBeNull();
     expect(validateInstagramUsername("explore")).toBeNull();
     expect(validateInstagramUsername("../admin")).toBeNull();
+  });
+});
+
+describe("extractInstagramProfileUsername", () => {
+  it("returns the username only for profile root pages", () => {
+    expect(extractInstagramProfileUsername("https://www.instagram.com/Alice.Doe/")).toBe("alice.doe");
+    expect(extractInstagramProfileUsername("https://instagram.com/alice?hl=en")).toBe("alice");
+    expect(extractInstagramProfileUsername("https://www.instagram.com/p/AbC123/")).toBeNull();
+    expect(extractInstagramProfileUsername("https://www.instagram.com/alice/reels/")).toBeNull();
+    expect(extractInstagramProfileUsername("https://www.instagram.com/explore/")).toBeNull();
+    expect(extractInstagramProfileUsername("https://www.instagram.com/")).toBeNull();
+    expect(extractInstagramProfileUsername("https://evil.com/alice/")).toBeNull();
+    expect(extractInstagramProfileUsername("not a url")).toBeNull();
   });
 });
 

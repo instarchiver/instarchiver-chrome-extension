@@ -18,4 +18,4 @@ If WXT can't open Chrome for you (hello, WSL), open `chrome://extensions`, turn 
 
 Dev builds talk to `localhost:3000` (site) and `localhost:8000` (API). Production builds talk to `instarchiver.net` and `api.instarchiver.net`. To point somewhere else, copy `.env.example` to `.env.development.local` and set `WXT_SITE_URL` or `WXT_API_URL`. Then restart `npm run dev`, since the values are baked in at build time and the extension does not read your mind.
 
-Other scripts: `npm run build`, `npm run zip` (store package) and `npm run compile` (type check).
+Other scripts: `npm run build`, `npm run zip` (store package), `npm run compile` (type check) and `npm run lint` (Biome). A pre-commit hook runs lint and the type check for you, so you can't "forget". CI runs everything again on every PR anyway.

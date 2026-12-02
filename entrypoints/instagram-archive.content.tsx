@@ -328,7 +328,7 @@ export default defineContentScript({
         return;
       }
 
-      if (activeHoveredElement && activeHoveredElement.contains(target)) {
+      if (activeHoveredElement?.contains(target)) {
         cancelHideTimer();
         return;
       }

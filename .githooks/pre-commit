@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+npx biome lint --staged --files-ignore-unknown=true --no-errors-on-unmatched
+npm run compile --silent

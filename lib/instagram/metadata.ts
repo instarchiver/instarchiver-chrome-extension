@@ -260,9 +260,7 @@ export function parseInstagramJson(rawText: string): unknown {
 
 export function extractScriptsFromHtml(html: string): string[] {
   const results: string[] = [];
-  SCRIPT_TAG_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = SCRIPT_TAG_RE.exec(html)) !== null) {
+  for (const match of html.matchAll(SCRIPT_TAG_RE)) {
     const attrs = match[1] ?? "";
     const body = match[2] ?? "";
     if (JSON_SCRIPT_TYPE_RE.test(attrs) && body.trim().length > 0) {

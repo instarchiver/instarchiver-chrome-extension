@@ -2,13 +2,13 @@ import { useSyncExternalStore } from "react";
 import {
   Archive,
   ArrowClockwise,
-  ArrowSquareOut,
   CheckCircle,
   CircleNotch,
   Stop,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { parseInstagramStoryUrl } from "@/lib/instagram/url";
 import type { InstagramArchiveStore, ProfileArchiveState, UrlV2State } from "./store";
 
 const BASE_PILL =
@@ -64,6 +64,7 @@ function ArchivePill({
     : "h-[40px] gap-[8px] px-[14px] text-[13px]";
   const iconSize = compact ? 14 : 16;
   const archive = () => void store.inspectUrlV2(url);
+  const isStory = !compact && parseInstagramStoryUrl(url) !== null;
 
   return (
     <>
@@ -75,7 +76,7 @@ function ArchivePill({
         />
       )}
 
-      {state.status === "success" && state.post ? (
+      {state.status === "success" ? (
         <div className={`${BASE_PILL} ${heightClass} border-border bg-card text-foreground`}>
           <CheckCircle
             size={iconSize}
@@ -83,16 +84,7 @@ function ArchivePill({
             className="shrink-0 text-success"
             aria-hidden="true"
           />
-          <span>{state.created ? "Archived" : "Already archived"}</span>
-          <a
-            href={state.post.postUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-[4px] rounded-md px-[6px] py-[2px] text-xs font-semibold text-accent hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-          >
-            <span>View</span>
-            <ArrowSquareOut size={13} aria-hidden="true" />
-          </a>
+          <span>OK</span>
         </div>
       ) : (
         <button
@@ -100,7 +92,7 @@ function ArchivePill({
           onClick={archive}
           disabled={state.status === "loading"}
           aria-busy={state.status === "loading"}
-          className={`${BASE_PILL} ${heightClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90 disabled:cursor-wait disabled:opacity-80`}
+          className={`${BASE_PILL} ${heightClass} cursor-pointer border-transparent bg-accent text-accent-foreground hover:opacity-90 disabled:cursor-wait disabled:opacity-80 ${isStory ? "story-ring" : ""}`}
         >
           {state.status === "loading" ? (
             <>
@@ -120,7 +112,7 @@ function ArchivePill({
           ) : (
             <>
               <Archive size={iconSize} weight="bold" aria-hidden="true" />
-              <span>{compact ? "Archive" : "Archive post"}</span>
+              <span>{compact ? "Archive" : isStory ? "Archive story" : "Archive post"}</span>
             </>
           )}
         </button>
@@ -166,7 +158,7 @@ function ProfileArchivePanel({
 
   if (state.status === "finished") {
     const { result } = state;
-    const { created, existing, failed } = result.counts;
+    const { accepted, failed } = result.counts;
     return (
       <>
         {result.error && (
@@ -185,7 +177,7 @@ function ProfileArchivePanel({
           />
           <span>
             {result.status === "stopped" ? "Stopped: " : ""}
-            {created} new · {existing} already · {failed} failed
+            {accepted} OK · {failed} failed
           </span>
           <button
             type="button"

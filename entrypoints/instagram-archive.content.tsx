@@ -10,11 +10,12 @@ import type { AuthStatus } from "@/lib/auth/types";
 import {
   clampHoverPosition,
   collectPostLinks,
+  findMediaElement,
   resolveHoveredPost,
 } from "@/lib/instagram/hover";
 import {
   fetchInstagramPostMetadata,
-  logInstagramArchiveV2Result,
+  fetchInstagramStoryMetadata,
   logInstagramMetadataFailure,
   logInstagramPostMetadata,
   type InstagramPostMetadata,
@@ -24,6 +25,7 @@ import {
   extractInstagramProfileUsername,
   extractInstagramShortcode,
   normalizeInstagramPostUrl,
+  parseInstagramStoryUrl,
 } from "@/lib/instagram/url";
 import type { ArchivePostResponse } from "@/lib/posts/types";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
@@ -51,7 +53,10 @@ export default defineContentScript({
   runAt: "document_idle",
   async main(ctx) {
     let authStatus: AuthStatus = { authenticated: false, userId: null };
-    let currentPostUrl: string | null = normalizeInstagramPostUrl(window.location.href);
+    // A story page counts as the current "post" so it gets the same archive pill.
+    const pageItemUrl = (rawUrl: string) =>
+      normalizeInstagramPostUrl(rawUrl) ?? parseInstagramStoryUrl(rawUrl)?.url ?? null;
+    let currentPostUrl: string | null = pageItemUrl(window.location.href);
     let currentProfileUsername: string | null = extractInstagramProfileUsername(
       window.location.href
     );
@@ -70,7 +75,10 @@ export default defineContentScript({
     let badgeRafId: number | null = null;
 
     const store = createInstagramArchiveStore({
-      inspectPostV2: (canonicalUrl, { isStale }) => archivePostUrl(canonicalUrl, isStale),
+      inspectPostV2: (canonicalUrl, { isStale }) =>
+        parseInstagramStoryUrl(canonicalUrl)
+          ? logStoryUrl(canonicalUrl)
+          : archivePostUrl(canonicalUrl, isStale),
       archiveProfile: (_username, { signal, onProgress }) => {
         resetPostBadges();
         return runProfileArchive({
@@ -149,11 +157,8 @@ export default defineContentScript({
         doc: document,
       });
       if (!result.ok) {
-        logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
         return { ok: false, error: result.error };
       }
-
-      logInstagramPostMetadata(result.metadata);
 
       if (ctx.isInvalid || isStale()) {
         return { ok: false, error: "Session changed." };
@@ -163,12 +168,30 @@ export default defineContentScript({
       if (!response.ok) {
         return { ok: false, code: response.code, error: response.error };
       }
-      return {
-        ok: true,
-        metadata: result.metadata,
-        created: response.created,
-        post: response.post,
-      };
+      return { ok: true, metadata: result.metadata };
+    }
+
+    // shortcut: stories are only logged to the console, not sent to the backend yet.
+    async function logStoryUrl(storyUrl: string): Promise<V2InspectResult> {
+      // The largest image or video on screen is the open story; its file name identifies it.
+      const media = findMediaElement(document.body, 200, 200) as
+        | HTMLImageElement
+        | HTMLVideoElement
+        | null;
+      const visibleMediaUrls = media
+        ? [media.currentSrc, media instanceof HTMLVideoElement ? media.poster : ""]
+        : [];
+      const result = await fetchInstagramStoryMetadata(
+        storyUrl,
+        { origin: window.location.origin, cookie: document.cookie, doc: document },
+        visibleMediaUrls
+      );
+      if (!result.ok) {
+        logInstagramMetadataFailure(storyUrl, result.error, result.attempts);
+        return { ok: false, error: result.error };
+      }
+      logInstagramPostMetadata(result.metadata);
+      return { ok: true, metadata: result.metadata };
     }
 
     async function sendArchive(
@@ -184,15 +207,9 @@ export default defineContentScript({
           raw: rawPayload,
         })) as ArchivePostResponse | undefined;
       } catch {
-        const reloadError: ArchivePostResponse = {
-          ok: false,
-          error: "Extension was reloaded. Refresh the page and try again.",
-        };
-        logInstagramArchiveV2Result(canonicalUrl, reloadError);
-        return reloadError;
+        return { ok: false, error: "Extension was reloaded. Refresh the page and try again." };
       }
 
-      logInstagramArchiveV2Result(canonicalUrl, response);
       return (
         response ?? { ok: false, error: "Could not reach Instarchiver background service." }
       );
@@ -368,7 +385,7 @@ export default defineContentScript({
     }
 
     function handleUrlChange(rawUrl: string) {
-      const nextPostUrl = normalizeInstagramPostUrl(rawUrl);
+      const nextPostUrl = pageItemUrl(rawUrl);
       const nextProfileUsername = extractInstagramProfileUsername(rawUrl);
       if (nextPostUrl === currentPostUrl && nextProfileUsername === currentProfileUsername) return;
       currentPostUrl = nextPostUrl;

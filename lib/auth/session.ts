@@ -397,10 +397,9 @@ export function createSessionManager({
     let promise!: Promise<ArchivePostResponse>;
     promise = (async (): Promise<ArchivePostResponse> => {
       try {
-        const result = await archivePostRequest(
+        await archivePostRequest(
           apiClient,
           canonicalUrl,
-          siteUrl,
           controller.signal,
           validatedRaw
         );
@@ -411,7 +410,7 @@ export function createSessionManager({
             error: "Session changed. Please sign in again.",
           };
         }
-        return { ok: true, created: result.created, post: result.post };
+        return { ok: true };
       } catch (error) {
         if (controller.signal.aborted || sessionEpoch !== startEpoch) {
           return {

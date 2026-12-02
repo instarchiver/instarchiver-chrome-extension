@@ -4,6 +4,7 @@ import {
   extractMediaFromScriptJson,
   extractScriptsFromHtml,
   fetchInstagramPostMetadata,
+  fetchInstagramStoryMetadata,
   getCookieValue,
   logInstagramMetadataFailure,
   logInstagramPostMetadata,
@@ -382,6 +383,71 @@ describe("fetchInstagramPostMetadata", () => {
   });
 });
 
+describe("fetchInstagramStoryMetadata", () => {
+  const storyUrl = "https://www.instagram.com/stories/alice/3512345678901234567/?r=1";
+
+  it("fetches the story by media id from the URL", async () => {
+    const fetchFn = vi.fn(async () =>
+      makeResponse(
+        JSON.stringify({
+          items: [{ pk: "3512345678901234567", user: { pk: "9", username: "alice" } }],
+        })
+      )
+    ) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(storyUrl, { fetchFn });
+
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://www.instagram.com/api/v1/media/3512345678901234567/info/",
+      expect.objectContaining({ credentials: "include" })
+    );
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.url).toBe("https://www.instagram.com/stories/alice/3512345678901234567/");
+    expect(result.metadata.owner?.username).toBe("alice");
+  });
+
+  it("reports the failed attempt on HTTP errors", async () => {
+    const fetchFn = vi.fn(async () => makeResponse("", { status: 404 })) as unknown as typeof fetch;
+    const result = await fetchInstagramStoryMetadata(storyUrl, { fetchFn });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.attempts).toEqual([{ strategy: "api_v1_media_info", reason: "HTTP 404" }]);
+  });
+
+  it("picks the story matching the on-screen media when the URL has no id", async () => {
+    const story = (pk: string, file: string) => ({
+      pk,
+      user: { pk: "9", username: "alice" },
+      image_versions2: {
+        candidates: [{ url: `https://cdn.example.com/v/t51/${file}?stp=dst-jpg_e35`, width: 1080, height: 1920 }],
+      },
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({ reels: { "9": { items: [story("111", "a_n.jpg"), story("222", "b_n.jpg")] } } })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      ["https://scontent.cdninstagram.com/v/t51/b_n.jpg?stp=dst-jpg_s640x640"]
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("222");
+    expect(result.metadata.source).toBe("api_v1_reels_media");
+    expect(result.metadata.url).toBe("https://www.instagram.com/stories/alice/222/");
+  });
+});
+
 describe("console metadata logging", () => {
   it("logs detailed post metadata without leaking sensitive cookie strings", async () => {
     const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
@@ -433,13 +499,8 @@ describe("console metadata logging", () => {
     expect(warnSpy).toHaveBeenCalledWith("Error:", "Failed");
   });
 
-  it("falls back pk to shortcodeToMediaId when pk and id are missing and logs archive results", async () => {
-    const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const groupEndSpy = vi.spyOn(console, "groupEnd").mockImplementation(() => {});
-
-    const { normalizeInstagramMediaItem, logInstagramArchiveV2Result } = await import(
+  it("falls back pk to shortcodeToMediaId when pk and id are missing", async () => {
+    const { normalizeInstagramMediaItem } = await import(
       "@/lib/instagram/metadata"
     );
 
@@ -455,26 +516,5 @@ describe("console metadata logging", () => {
       { url: "https://www.instagram.com/p/Df_U_eYPYE_/", source: "html_ssr_json" }
     );
     expect(metadata.pk).toBe("4035036114023448895");
-
-    logInstagramArchiveV2Result("https://www.instagram.com/p/Df_U_eYPYE_/", {
-      ok: true,
-      created: true,
-      post: {
-        id: "4035036114023448895",
-        username: "kten001",
-        postUrl: "http://localhost:3000/posts/4035036114023448895",
-      },
-    });
-    expect(groupSpy).toHaveBeenCalledWith(
-      "[Instarchiver v2] Archive response - https://www.instagram.com/p/Df_U_eYPYE_/"
-    );
-    expect(logSpy).toHaveBeenCalledWith("Created:", true);
-    expect(groupEndSpy).toHaveBeenCalledTimes(1);
-
-    logInstagramArchiveV2Result("https://www.instagram.com/p/BAD/", undefined);
-    expect(warnSpy).toHaveBeenCalledWith(
-      "Response:",
-      "No response from background service"
-    );
   });
 });

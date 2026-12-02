@@ -1,10 +1,8 @@
 import { ApiError, AuthExpiredError, type createApiClient } from "../api/client";
 import { isAllowedInstagramOrigin } from "../instagram/url";
-import type { ArchivePostResponse, ArchivedPostSummary } from "./types";
+import type { ArchivePostResponse } from "./types";
 
 export const POST_ARCHIVE_TIMEOUT_MS = 65_000;
-
-const SAFE_POST_ID_RE = /^[A-Za-z0-9_-]{1,50}$/;
 
 export interface ArchiveSender {
   id?: string;
@@ -20,13 +18,6 @@ export function isAuthorizedArchiveSender(
   if (sender.id !== runtimeId) return false;
   if (!sender.tab) return true;
   return sender.frameId === 0 && isAllowedInstagramOrigin(sender.url);
-}
-
-interface RawPostResponse {
-  id?: unknown;
-  user?: {
-    username?: unknown;
-  } | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -87,10 +78,9 @@ function parseRetryAfterSeconds(raw: string | null | undefined): number | undefi
 export async function archivePostRequest(
   apiClient: ReturnType<typeof createApiClient>,
   canonicalUrl: string,
-  siteUrl: string,
   signal?: AbortSignal,
   raw?: Record<string, unknown>
-): Promise<{ created: boolean; post: ArchivedPostSummary }> {
+): Promise<void> {
   let body: string;
   try {
     body = JSON.stringify(raw !== undefined ? { url: canonicalUrl, raw } : { url: canonicalUrl });
@@ -98,36 +88,19 @@ export async function archivePostRequest(
     throw new ApiError(400, "/instagram/posts/", { raw: ["Invalid raw post payload."] });
   }
 
-  const { status, data } = await apiClient.fetchJsonWithStatus<RawPostResponse>(
-    "/instagram/posts/",
-    {
+  try {
+    await apiClient.fetchJsonWithStatus<unknown>("/instagram/posts/", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
       timeoutMs: POST_ARCHIVE_TIMEOUT_MS,
       signal,
-    }
-  );
-
-  const rawId = typeof data?.id === "string" ? data.id.trim() : "";
-  if (!SAFE_POST_ID_RE.test(rawId)) {
-    throw new ApiError(status, "/instagram/posts/", data);
+    });
+  } catch (error) {
+    // Any 2xx counts as success; the client only throws on one when the body isn't JSON.
+    if (error instanceof ApiError && error.status >= 200 && error.status < 300) return;
+    throw error;
   }
-
-  const rawUsername =
-    isRecord(data.user) && typeof data.user.username === "string"
-      ? data.user.username.trim()
-      : "";
-  const normalizedSiteUrl = siteUrl.replace(/\/+$/, "");
-
-  return {
-    created: status === 201,
-    post: {
-      id: rawId,
-      username: rawUsername,
-      postUrl: `${normalizedSiteUrl}/posts/${encodeURIComponent(rawId)}`,
-    },
-  };
 }
 
 export function mapArchiveError(

@@ -376,27 +376,8 @@ describe("createSessionManager", () => {
     expect(keepAlive).toHaveBeenCalledTimes(2);
     expect(fetchFn).toHaveBeenCalledTimes(1);
 
-    resolveFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 201));
-    await expect(Promise.all([p1, p2])).resolves.toEqual([
-      {
-        ok: true,
-        created: true,
-        post: {
-          id: "123456",
-          username: "alice",
-          postUrl: "https://instarchiver.net/posts/123456",
-        },
-      },
-      {
-        ok: true,
-        created: true,
-        post: {
-          id: "123456",
-          username: "alice",
-          postUrl: "https://instarchiver.net/posts/123456",
-        },
-      },
-    ]);
+    resolveFetch(jsonResponse({ id: 42, status: "pending" }, 202));
+    await expect(Promise.all([p1, p2])).resolves.toEqual([{ ok: true }, { ok: true }]);
 
     // Interval should be cleared once all requests settle.
     await vi.advanceTimersByTimeAsync(3_000);
@@ -500,10 +481,10 @@ describe("createSessionManager", () => {
       })
     );
 
-    resolveUrlFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 200));
-    resolveRawFetch(jsonResponse({ id: "4035036114023448895", user: { username: "alice" } }, 201));
+    resolveUrlFetch(jsonResponse({ id: 1, status: "pending" }, 202));
+    resolveRawFetch(jsonResponse({ id: 2, status: "pending" }, 202));
 
-    await expect(urlPromise).resolves.toMatchObject({ ok: true, created: false });
-    await expect(rawPromise).resolves.toMatchObject({ ok: true, created: true });
+    await expect(urlPromise).resolves.toEqual({ ok: true });
+    await expect(rawPromise).resolves.toEqual({ ok: true });
   });
 });

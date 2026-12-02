@@ -38,7 +38,7 @@ describe("runProfileArchive", () => {
     // BBB shows up twice under two URL forms, as the profile grid does.
     const grid = fakeGrid([[post("AAA"), "https://www.instagram.com/alice/p/BBB/"], [post("BBB"), post("CCC")]]);
     const archive = vi.fn(async (url: string): Promise<ProfileArchiveItemResult> =>
-      url.includes("CCC") ? { ok: false, error: "boom" } : { ok: true, created: url.includes("AAA") }
+      url.includes("CCC") ? { ok: false, error: "boom" } : { ok: true }
     );
     const onProgress = vi.fn();
     const focusPost = vi.fn();
@@ -61,7 +61,7 @@ describe("runProfileArchive", () => {
     ]);
     expect(result).toEqual({
       status: "done",
-      counts: { processed: 3, total: null, created: 1, existing: 1, failed: 1 },
+      counts: { processed: 3, total: null, accepted: 2, failed: 1 },
     });
     expect(onProgress).toHaveBeenLastCalledWith(result.counts);
     expect(focusPost.mock.calls).toEqual(archive.mock.calls);
@@ -70,9 +70,9 @@ describe("runProfileArchive", () => {
       [post("AAA"), "queued"],
       [userBBB, "queued"],
       [post("AAA"), "archiving"],
-      [post("AAA"), "created", undefined],
+      [post("AAA"), "accepted", undefined],
       [userBBB, "archiving"],
-      [userBBB, "existing", undefined],
+      [userBBB, "accepted", undefined],
       [post("CCC"), "queued"],
       [post("CCC"), "archiving"],
       [post("CCC"), "failed", "boom"],
@@ -119,7 +119,7 @@ describe("runProfileArchive", () => {
 });
 
 describe("store profile archive", () => {
-  const counts = { processed: 1, total: 5, created: 1, existing: 0, failed: 0 };
+  const counts = { processed: 1, total: 5, accepted: 1, failed: 0 };
 
   it("cancels the run when the user leaves the profile and keeps a summary on Stop", async () => {
     let signal: AbortSignal | undefined;

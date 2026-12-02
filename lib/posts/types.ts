@@ -4,19 +4,13 @@ export type PostArchiveMessage = {
   raw?: unknown;
 };
 
-export interface ArchivedPostSummary {
-  id: string;
-  username: string;
-  postUrl: string;
-}
-
 export type ArchivePostErrorCode =
   | "SESSION_EXPIRED"
   | "INVALID_URL"
   | "RATE_LIMITED";
 
 export type ArchivePostResponse =
-  | { ok: true; created: boolean; post: ArchivedPostSummary }
+  | { ok: true }
   | {
       ok: false;
       code?: ArchivePostErrorCode;

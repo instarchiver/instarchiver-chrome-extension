@@ -4,6 +4,7 @@ import {
   extractInstagramShortcode,
   isAllowedInstagramOrigin,
   normalizeInstagramPostUrl,
+  parseInstagramStoryUrl,
   shortcodeToMediaId,
   validateInstagramUsername,
 } from "@/lib/instagram/url";
@@ -146,5 +147,35 @@ describe("shortcodeToMediaId", () => {
     expect(shortcodeToMediaId("AAAA")).toBeNull();
     expect(shortcodeToMediaId("abc$123")).toBeNull();
     expect(shortcodeToMediaId("A".repeat(29))).toBeNull();
+  });
+});
+
+describe("parseInstagramStoryUrl", () => {
+  it("parses a story URL into canonical url, username and media id", () => {
+    expect(
+      parseInstagramStoryUrl("https://m.instagram.com/stories/Alice.Example/3512345678901234567?r=1")
+    ).toEqual({
+      url: "https://www.instagram.com/stories/alice.example/3512345678901234567/",
+      username: "alice.example",
+      mediaId: "3512345678901234567",
+    });
+  });
+
+  it("accepts the id-less URL of the first story opened", () => {
+    expect(parseInstagramStoryUrl("https://www.instagram.com/stories/alice")).toEqual({
+      url: "https://www.instagram.com/stories/alice/",
+      username: "alice",
+      mediaId: null,
+    });
+  });
+
+  it.each([
+    "https://www.instagram.com/stories/highlights/17912345678901234/",
+    "https://www.instagram.com/stories/alice/abc/",
+    "https://evil.com/stories/alice/123/",
+    "https://www.instagram.com:8443/stories/alice/123/",
+    "https://www.instagram.com/p/AbC123/",
+  ])("rejects %s", (url) => {
+    expect(parseInstagramStoryUrl(url)).toBeNull();
   });
 });

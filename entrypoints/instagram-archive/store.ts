@@ -2,26 +2,16 @@ import type { AuthStatus } from "@/lib/auth/types";
 import type { HoverPostTarget } from "@/lib/instagram/hover";
 import type { InstagramPostMetadata } from "@/lib/instagram/metadata";
 import type { ProfileArchiveCounts, ProfileArchiveResult } from "@/lib/instagram/profile";
-import type { ArchivedPostSummary, ArchivePostErrorCode } from "@/lib/posts/types";
+import type { ArchivePostErrorCode } from "@/lib/posts/types";
 
 export type UrlV2State =
   | { status: "idle" }
   | { status: "loading" }
-  | {
-      status: "success";
-      metadata: InstagramPostMetadata;
-      created?: boolean;
-      post?: ArchivedPostSummary;
-    }
+  | { status: "success"; metadata: InstagramPostMetadata }
   | { status: "error"; error: string };
 
 export type V2InspectResult =
-  | {
-      ok: true;
-      metadata: InstagramPostMetadata;
-      created?: boolean;
-      post?: ArchivedPostSummary;
-    }
+  | { ok: true; metadata: InstagramPostMetadata }
   | { ok: false; code?: ArchivePostErrorCode; error: string };
 
 export interface V2InspectContext {
@@ -51,8 +41,7 @@ export interface ArchiveOverlaySnapshot {
 const EMPTY_COUNTS: ProfileArchiveCounts = {
   processed: 0,
   total: null,
-  created: 0,
-  existing: 0,
+  accepted: 0,
   failed: 0,
 };
 
@@ -284,12 +273,7 @@ export function createInstagramArchiveStore({
       if (result.ok) {
         v2ByUrl = {
           ...v2ByUrl,
-          [url]: {
-            status: "success",
-            metadata: result.metadata,
-            ...(result.created !== undefined ? { created: result.created } : {}),
-            ...(result.post !== undefined ? { post: result.post } : {}),
-          },
+          [url]: { status: "success", metadata: result.metadata },
         };
       } else {
         v2ByUrl = {

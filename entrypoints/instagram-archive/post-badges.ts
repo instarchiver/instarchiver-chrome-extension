@@ -7,8 +7,7 @@ const BADGE_ATTR = "data-instarchiver-badge";
 const BADGES: Record<PostArchiveStatus, { label: string; background: string }> = {
   queued: { label: "Waiting", background: "rgba(24, 24, 27, 0.72)" },
   archiving: { label: "Archiving...", background: "#4f46e5" },
-  created: { label: "Archived", background: "#047857" },
-  existing: { label: "Already archived", background: "#047857" },
+  accepted: { label: "OK", background: "#047857" },
   failed: { label: "Failed", background: "#b91c1c" },
 };
 

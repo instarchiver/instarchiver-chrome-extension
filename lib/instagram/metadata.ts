@@ -1,13 +1,14 @@
-import type { ArchivePostResponse } from "../posts/types";
 import {
   ALLOWED_INSTAGRAM_ORIGINS,
   extractInstagramShortcode,
   normalizeInstagramPostUrl,
+  parseInstagramStoryUrl,
   shortcodeToMediaId,
 } from "./url";
 
 export type InstagramMetadataSource =
   | "api_v1_media_info"
+  | "api_v1_reels_media"
   | "web_a1_json"
   | "document_script_json"
   | "html_ssr_json";
@@ -972,6 +973,102 @@ export async function fetchInstagramPostMetadata(
   };
 }
 
+function mediaFileName(url: string): string | null {
+  try {
+    return new URL(url).pathname.split("/").pop() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches a story's metadata. With a media id in the URL it reads that media
+ * directly. Without one, it loads the user's active stories and picks the one
+ * whose image or video file name matches what is on screen (`visibleMediaUrls`).
+ */
+export async function fetchInstagramStoryMetadata(
+  rawUrl: string,
+  deps: FetchMetadataDeps = {},
+  visibleMediaUrls: string[] = []
+): Promise<InstagramMetadataFetchResult> {
+  const story = parseInstagramStoryUrl(rawUrl);
+  if (!story) {
+    return { ok: false, error: "Invalid Instagram story URL.", attempts: [] };
+  }
+
+  const fetchFn = deps.fetchFn ?? fetch;
+  const origin =
+    deps.origin && ALLOWED_INSTAGRAM_ORIGINS.has(deps.origin) ? deps.origin : DEFAULT_IG_ORIGIN;
+  const headers = buildInstagramHeaders(deps.cookie ?? "", deps.doc);
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const getJson = async (path: string): Promise<unknown> => {
+    const res = await fetchFn(`${origin}${path}`, {
+      method: "GET",
+      credentials: "include",
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return parseInstagramJson(await res.text());
+  };
+
+  const strategy: InstagramMetadataSource = story.mediaId
+    ? "api_v1_media_info"
+    : "api_v1_reels_media";
+  let reason: string;
+  try {
+    let item: JsonRecord | undefined;
+    if (story.mediaId) {
+      const payload = await getJson(`/api/v1/media/${story.mediaId}/info/`);
+      item = isRecord(payload) ? toRecordArray(payload.items)[0] : undefined;
+      reason = "Response contained no media item";
+    } else {
+      const profile = await getJson(
+        `/api/v1/users/web_profile_info/?username=${encodeURIComponent(story.username)}`
+      );
+      const userId =
+        isRecord(profile) && isRecord(profile.data) && isRecord(profile.data.user)
+          ? asString(profile.data.user.id)
+          : null;
+      if (!userId) throw new Error("Could not resolve user id");
+
+      const reels = await getJson(`/api/v1/feed/reels_media/?reel_ids=${userId}`);
+      const reel =
+        isRecord(reels) && isRecord(reels.reels) && isRecord(reels.reels[userId])
+          ? reels.reels[userId]
+          : null;
+      const wanted = new Set(visibleMediaUrls.map(mediaFileName).filter(Boolean));
+      item = toRecordArray(reel?.items).find((candidate) =>
+        [...extractImageCandidates(candidate), ...extractVideoVersions(candidate)].some(
+          (media) => wanted.has(mediaFileName(media.url))
+        )
+      );
+      reason = "No active story matches the media on screen";
+    }
+
+    if (item) {
+      const pk = asString(item.pk);
+      return {
+        ok: true,
+        metadata: normalizeInstagramMediaItem(item, {
+          url: pk ? `https://www.instagram.com/stories/${story.username}/${pk}/` : story.url,
+          source: strategy,
+        }),
+      };
+    }
+  } catch (error) {
+    reason = error instanceof Error ? error.message : "Request failed";
+  }
+
+  return {
+    ok: false,
+    error: story.mediaId
+      ? "Could not fetch story metadata. The story may have expired or be unavailable."
+      : "Could not tell which story is showing. Go to the next story and try again.",
+    attempts: [{ strategy, reason }],
+  };
+}
+
 export function logInstagramPostMetadata(metadata: InstagramPostMetadata): void {
   const authorLabel = metadata.owner?.username ? `@${metadata.owner.username}` : "unknown";
   const itemLabel = metadata.shortcode ?? metadata.id ?? metadata.url;
@@ -1014,22 +1111,5 @@ export function logInstagramMetadataFailure(
   console.group(`[Instarchiver v2] Failed to fetch metadata - ${url}`);
   console.warn("Error:", error);
   console.log("Strategy attempts:", attempts);
-  console.groupEnd();
-}
-
-export function logInstagramArchiveV2Result(
-  url: string,
-  response: ArchivePostResponse | undefined
-): void {
-  if (response?.ok) {
-    console.group(`[Instarchiver v2] Archive response - ${url}`);
-    console.log("Created:", response.created);
-    console.log("Post:", response.post);
-    console.groupEnd();
-    return;
-  }
-
-  console.group(`[Instarchiver v2] Archive failed - ${url}`);
-  console.warn("Response:", response ?? "No response from background service");
   console.groupEnd();
 }

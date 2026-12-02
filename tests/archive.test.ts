@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 describe("archivePostRequest", () => {
-  it("posts canonical URL with JSON Content-Type and maps 201 and 200 responses", async () => {
+  it("posts canonical URL with JSON Content-Type and resolves on any 2xx", async () => {
     const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       expect(init?.method).toBe("POST");
@@ -40,42 +40,12 @@ describe("archivePostRequest", () => {
       expect(init?.body).toBe(
         JSON.stringify({ url: "https://www.instagram.com/p/Df4Cd5oH9Gv/" })
       );
-      return jsonResponse(
-        { id: "4032984317144584623", user: { username: "m.wahyyu.28" } },
-        201
-      );
+      return jsonResponse({ id: 42, status: "pending" }, 202);
     }) as unknown as typeof fetch;
 
-    const createdResult = await archivePostRequest(
-      buildClient(fetchFn),
-      "https://www.instagram.com/p/Df4Cd5oH9Gv/",
-      "https://instarchiver.net/"
-    );
-    expect(createdResult).toEqual({
-      created: true,
-      post: {
-        id: "4032984317144584623",
-        username: "m.wahyyu.28",
-        postUrl: "https://instarchiver.net/posts/4032984317144584623",
-      },
-    });
-
-    const existingFetch = vi.fn(async () =>
-      jsonResponse({ id: "4032984317144584623", user: null }, 200)
-    ) as unknown as typeof fetch;
-    const existingResult = await archivePostRequest(
-      buildClient(existingFetch),
-      "https://www.instagram.com/p/Df4Cd5oH9Gv/",
-      "https://instarchiver.net"
-    );
-    expect(existingResult).toEqual({
-      created: false,
-      post: {
-        id: "4032984317144584623",
-        username: "",
-        postUrl: "https://instarchiver.net/posts/4032984317144584623",
-      },
-    });
+    await expect(
+      archivePostRequest(buildClient(fetchFn), "https://www.instagram.com/p/Df4Cd5oH9Gv/")
+    ).resolves.toBeUndefined();
     expect(POST_ARCHIVE_TIMEOUT_MS).toBe(65_000);
   });
 
@@ -94,27 +64,17 @@ describe("archivePostRequest", () => {
           raw: rawPayload,
         })
       );
-      return jsonResponse(
-        { id: "4035036114023448895", user: { username: "alice" } },
-        201
-      );
+      return jsonResponse({ id: 7, status: "pending" }, 202);
     }) as unknown as typeof fetch;
 
-    const result = await archivePostRequest(
-      buildClient(fetchFn),
-      "https://www.instagram.com/p/Df_U_eYPYE_/",
-      "http://localhost:3000",
-      undefined,
-      rawPayload
-    );
-    expect(result).toEqual({
-      created: true,
-      post: {
-        id: "4035036114023448895",
-        username: "alice",
-        postUrl: "http://localhost:3000/posts/4035036114023448895",
-      },
-    });
+    await expect(
+      archivePostRequest(
+        buildClient(fetchFn),
+        "https://www.instagram.com/p/Df_U_eYPYE_/",
+        undefined,
+        rawPayload
+      )
+    ).resolves.toBeUndefined();
 
     const circular: Record<string, unknown> = {};
     circular.self = circular;
@@ -123,7 +83,6 @@ describe("archivePostRequest", () => {
       archivePostRequest(
         buildClient(uncalledFetch),
         "https://www.instagram.com/p/Df_U_eYPYE_/",
-        "http://localhost:3000",
         undefined,
         circular
       )
@@ -134,16 +93,17 @@ describe("archivePostRequest", () => {
     expect(uncalledFetch).not.toHaveBeenCalled();
   });
 
-  it("rejects dot-segment or whitespace post IDs", async () => {
-    for (const badId of ["..", "   ", "bad/id", ""]) {
-      const fetchFn = vi.fn(async () => jsonResponse({ id: badId }, 201)) as unknown as typeof fetch;
+  it("treats any 2xx as success, whatever the body", async () => {
+    for (const res of [
+      jsonResponse({ unexpected: true }, 200),
+      jsonResponse(null, 201),
+      new Response(null, { status: 204 }),
+      new Response("ok", { status: 202 }),
+    ]) {
+      const fetchFn = vi.fn(async () => res) as unknown as typeof fetch;
       await expect(
-        archivePostRequest(
-          buildClient(fetchFn),
-          "https://www.instagram.com/p/AbC/",
-          "https://instarchiver.net"
-        )
-      ).rejects.toBeInstanceOf(ApiError);
+        archivePostRequest(buildClient(fetchFn), "https://www.instagram.com/p/AbC/")
+      ).resolves.toBeUndefined();
     }
   });
 });
@@ -386,29 +346,13 @@ describe("createInstagramArchiveStore", () => {
       raw: {},
     };
 
-    const postSummary = {
-      id: "123",
-      username: "alice",
-      postUrl: "http://localhost:3000/posts/123",
-    };
-
     let resolveSwitchOld!: (res: { ok: true; metadata: typeof sampleMetadata }) => void;
-    let resolveSwitchNew!: (res: {
-      ok: true;
-      metadata: typeof sampleMetadata;
-      created: boolean;
-      post: typeof postSummary;
-    }) => void;
+    let resolveSwitchNew!: (res: { ok: true; metadata: typeof sampleMetadata }) => void;
     let oldContextIsStale: (() => boolean) | undefined;
 
     const inspectPostV2 = vi
       .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        metadata: sampleMetadata,
-        created: true,
-        post: postSummary,
-      })
+      .mockResolvedValueOnce({ ok: true, metadata: sampleMetadata })
       .mockImplementationOnce(async () => {
         store.syncAuthStatus({ authenticated: false, userId: null });
         return { ok: false as const, code: "SESSION_EXPIRED" as const, error: "Expired" };
@@ -437,8 +381,6 @@ describe("createInstagramArchiveStore", () => {
     expect(store.getSnapshot().v2State).toEqual({
       status: "success",
       metadata: sampleMetadata,
-      created: true,
-      post: postSummary,
     });
 
     // SESSION_EXPIRED race: auth status clears before inspectPostV2 returns.
@@ -462,19 +404,12 @@ describe("createInstagramArchiveStore", () => {
     await store.inspectUrlV2("https://www.instagram.com/p/RACE/");
     expect(inspectPostV2).toHaveBeenCalledTimes(4);
 
-    resolveSwitchNew({
-      ok: true,
-      metadata: sampleMetadata,
-      created: false,
-      post: postSummary,
-    });
+    resolveSwitchNew({ ok: true, metadata: sampleMetadata });
     await newPromise;
     store.setCurrentUrl("https://www.instagram.com/p/RACE/");
     expect(store.getSnapshot().v2State).toEqual({
       status: "success",
       metadata: sampleMetadata,
-      created: false,
-      post: postSummary,
     });
     store.dispose();
   });

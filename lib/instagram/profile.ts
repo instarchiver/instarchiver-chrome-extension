@@ -13,6 +13,8 @@ export type ProfileArchiveItemResult =
   | { ok: true; created?: boolean }
   | { ok: false; code?: ArchivePostErrorCode; error: string };
 
+export type PostArchiveStatus = "queued" | "archiving" | "created" | "existing" | "failed";
+
 export interface ProfileArchiveResult {
   status: "done" | "stopped" | "error";
   counts: ProfileArchiveCounts;
@@ -30,6 +32,7 @@ export interface RunProfileArchiveDeps {
   /** Fetches the post's details and archives it. */
   archive: (url: string) => Promise<ProfileArchiveItemResult>;
   onProgress?: (counts: ProfileArchiveCounts) => void;
+  onPostStatus?: (url: string, status: PostArchiveStatus, error?: string) => void;
   signal?: AbortSignal;
   scrollDelayMs?: number;
   postDelayMs?: number;
@@ -41,6 +44,11 @@ const DEFAULT_SCROLL_DELAY_MS = 1_500;
 const DEFAULT_POST_DELAY_MS = 1_000;
 const DEFAULT_MAX_IDLE_SCROLLS = 3;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
+
+function statusOf(result: ProfileArchiveItemResult): "created" | "existing" | "failed" {
+  if (!result.ok) return "failed";
+  return result.created ? "created" : "existing";
+}
 
 function sleep(ms: number): Promise<void> {
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
@@ -78,28 +86,30 @@ export async function runProfileArchive(deps: RunProfileArchiveDeps): Promise<Pr
       seen.add(key);
       return true;
     });
+    for (const url of fresh) deps.onPostStatus?.(url, "queued");
 
     for (const url of fresh) {
       if (aborted()) return finish("stopped");
 
       deps.focusPost?.(url);
+      deps.onPostStatus?.(url, "archiving");
       let result: ProfileArchiveItemResult;
       try {
         result = await deps.archive(url);
       } catch {
         result = { ok: false, error: "Unexpected error while archiving post." };
       }
-      if (aborted()) return finish("stopped");
+      if (aborted()) {
+        // A failure here is usually the abort itself, so the post counts as not archived yet.
+        deps.onPostStatus?.(url, result.ok ? statusOf(result) : "queued");
+        return finish("stopped");
+      }
+      const status = statusOf(result);
+      deps.onPostStatus?.(url, status, result.ok ? undefined : result.error);
 
       counts.processed += 1;
-      if (result.ok) {
-        if (result.created) counts.created += 1;
-        else counts.existing += 1;
-        consecutiveFailures = 0;
-      } else {
-        counts.failed += 1;
-        consecutiveFailures += 1;
-      }
+      counts[status] += 1;
+      consecutiveFailures = result.ok ? 0 : consecutiveFailures + 1;
       deps.onProgress?.({ ...counts });
 
       if (!result.ok && (result.code === "SESSION_EXPIRED" || result.code === "RATE_LIMITED")) {

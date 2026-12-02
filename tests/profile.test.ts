@@ -42,6 +42,7 @@ describe("runProfileArchive", () => {
     );
     const onProgress = vi.fn();
     const focusPost = vi.fn();
+    const onPostStatus = vi.fn();
 
     const result = await runProfileArchive({
       ...grid,
@@ -49,6 +50,7 @@ describe("runProfileArchive", () => {
       archive,
       onProgress,
       focusPost,
+      onPostStatus,
       maxIdleScrolls: 2,
     });
 
@@ -63,6 +65,18 @@ describe("runProfileArchive", () => {
     });
     expect(onProgress).toHaveBeenLastCalledWith(result.counts);
     expect(focusPost.mock.calls).toEqual(archive.mock.calls);
+    const userBBB = "https://www.instagram.com/alice/p/BBB/";
+    expect(onPostStatus.mock.calls).toEqual([
+      [post("AAA"), "queued"],
+      [userBBB, "queued"],
+      [post("AAA"), "archiving"],
+      [post("AAA"), "created", undefined],
+      [userBBB, "archiving"],
+      [userBBB, "existing", undefined],
+      [post("CCC"), "queued"],
+      [post("CCC"), "archiving"],
+      [post("CCC"), "failed", "boom"],
+    ]);
     // One scroll reveals batch 2, then 2 scrolls find nothing new and the run ends.
     expect(grid.scrollToBottom).toHaveBeenCalledTimes(3);
   });
@@ -86,16 +100,21 @@ describe("runProfileArchive", () => {
     expect(failing.counts.failed).toBe(2);
 
     const controller = new AbortController();
+    const onPostStatus = vi.fn();
     const stopped = await runProfileArchive({
       ...fakeGrid([[post("AAA"), post("BBB")]]),
       ...fast,
       signal: controller.signal,
+      onPostStatus,
       archive: async () => {
         controller.abort();
-        return { ok: true, created: true };
+        return { ok: false, error: "Session changed." };
       },
     });
     expect(stopped).toMatchObject({ status: "stopped", counts: { processed: 0 } });
+    // The abort cut the archive short, so AAA goes back to waiting and BBB is never touched.
+    expect(onPostStatus).toHaveBeenLastCalledWith(post("AAA"), "queued");
+    expect(onPostStatus).not.toHaveBeenCalledWith(post("BBB"), "archiving");
   });
 });
 

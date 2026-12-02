@@ -19,13 +19,15 @@ import {
   logInstagramPostMetadata,
   type InstagramPostMetadata,
 } from "@/lib/instagram/metadata";
-import { runProfileArchive } from "@/lib/instagram/profile";
+import { runProfileArchive, type PostArchiveStatus } from "@/lib/instagram/profile";
 import {
   extractInstagramProfileUsername,
+  extractInstagramShortcode,
   normalizeInstagramPostUrl,
 } from "@/lib/instagram/url";
 import type { ArchivePostResponse } from "@/lib/posts/types";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
+import { applyPostBadge, clearPostBadges } from "./instagram-archive/post-badges";
 import {
   createInstagramArchiveStore,
   type V2InspectResult,
@@ -63,13 +65,23 @@ export default defineContentScript({
     let activeHoveredUrl: string | null = null;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
     let positionRafId: number | null = null;
+    // Per-post bulk archive status, keyed by shortcode like the runner's dedupe.
+    const postStatuses = new Map<string, { status: PostArchiveStatus; error?: string }>();
+    let badgeRafId: number | null = null;
 
     const store = createInstagramArchiveStore({
       inspectPostV2: (canonicalUrl, { isStale }) => archivePostUrl(canonicalUrl, isStale),
-      archiveProfile: (_username, { signal, onProgress }) =>
-        runProfileArchive({
+      archiveProfile: (_username, { signal, onProgress }) => {
+        resetPostBadges();
+        return runProfileArchive({
           signal,
           onProgress,
+          onPostStatus: (url, status, error) => {
+            // The store goes idle on navigation or dismiss; late updates must not bring badges back.
+            if (store.getSnapshot().profileState.status === "idle") return;
+            postStatuses.set(postKey(url), { status, error });
+            renderPostBadges();
+          },
           collectPostUrls: () => collectProfilePostLinks().map((link) => link.url),
           scrollToBottom: () =>
             window.scrollTo({ top: document.documentElement.scrollHeight }),
@@ -79,13 +91,48 @@ export default defineContentScript({
               .find((link) => link.url === url)
               ?.element.scrollIntoView({ block: "center", behavior: "smooth" }),
           archive: (url) => archivePostUrl(url, () => signal.aborted),
-        }),
+        });
+      },
       onVisibilityChange: () => {
         void reconcileUi();
       },
     });
     store.setCurrentUrl(currentPostUrl);
     store.setProfileUsername(currentProfileUsername);
+
+    store.subscribe(() => {
+      if (postStatuses.size > 0 && store.getSnapshot().profileState.status === "idle") {
+        resetPostBadges();
+      }
+    });
+
+    function postKey(url: string): string {
+      return extractInstagramShortcode(url) ?? url;
+    }
+
+    function renderPostBadges() {
+      if (postStatuses.size === 0) return;
+      for (const { url, element } of collectProfilePostLinks()) {
+        const entry = postStatuses.get(postKey(url));
+        if (entry && element instanceof HTMLElement) {
+          applyPostBadge(element, entry.status, entry.error);
+        }
+      }
+    }
+
+    // Instagram mounts new grid tiles while scrolling, so badges are applied again.
+    function scheduleBadgeRender() {
+      if (postStatuses.size === 0 || badgeRafId !== null) return;
+      badgeRafId = requestAnimationFrame(() => {
+        badgeRafId = null;
+        renderPostBadges();
+      });
+    }
+
+    function resetPostBadges() {
+      postStatuses.clear();
+      clearPostBadges();
+    }
 
     function collectProfilePostLinks() {
       return collectPostLinks(document.querySelector("main") ?? document);
@@ -354,6 +401,10 @@ export default defineContentScript({
       passive: true,
     });
     ctx.addEventListener(window, "resize", handleViewportChange, { passive: true });
+    ctx.addEventListener(window, "scroll", scheduleBadgeRender, {
+      capture: true,
+      passive: true,
+    });
     ctx.addEventListener(document.documentElement, "pointerleave", () => {
       if (activeHoveredElement) scheduleHideHover();
     });
@@ -382,6 +433,11 @@ export default defineContentScript({
         cancelAnimationFrame(positionRafId);
         positionRafId = null;
       }
+      if (badgeRafId !== null) {
+        cancelAnimationFrame(badgeRafId);
+        badgeRafId = null;
+      }
+      resetPostBadges();
       store.dispose();
       shadowHostRef = null;
       isMounted = false;

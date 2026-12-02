@@ -4,6 +4,11 @@ export type PostArchiveMessage = {
   raw?: unknown;
 };
 
+export type StoryArchiveMessage = {
+  type: "STORY_ARCHIVE";
+  raw: unknown;
+};
+
 export type ArchivePostErrorCode =
   | "SESSION_EXPIRED"
   | "INVALID_URL"
@@ -24,5 +29,14 @@ export function isPostArchiveMessage(value: unknown): value is PostArchiveMessag
     value !== null &&
     "type" in value &&
     value.type === "POST_ARCHIVE"
+  );
+}
+
+export function isStoryArchiveMessage(value: unknown): value is StoryArchiveMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    value.type === "STORY_ARCHIVE"
   );
 }

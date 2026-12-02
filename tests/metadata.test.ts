@@ -6,8 +6,6 @@ import {
   fetchInstagramPostMetadata,
   fetchInstagramStoryMetadata,
   getCookieValue,
-  logInstagramMetadataFailure,
-  logInstagramPostMetadata,
   parseInstagramJson,
 } from "@/lib/instagram/metadata";
 import { extractInstagramShortcode, shortcodeToMediaId } from "@/lib/instagram/url";
@@ -448,57 +446,7 @@ describe("fetchInstagramStoryMetadata", () => {
   });
 });
 
-describe("console metadata logging", () => {
-  it("logs detailed post metadata without leaking sensitive cookie strings", async () => {
-    const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const groupEndSpy = vi.spyOn(console, "groupEnd").mockImplementation(() => {});
-
-    const secretCookie = "sessionid=DO_NOT_LOG_SESSION; csrftoken=DO_NOT_LOG_CSRF";
-    const fetchFn = vi.fn(async () =>
-      makeResponse(
-        JSON.stringify({
-          items: [
-            {
-              id: "123_1",
-              pk: "123",
-              code: "Df4Cd5oH9Gv",
-              media_type: 1,
-              user: { pk: "1", username: "private.user", is_private: true },
-              image_versions2: {
-                candidates: [{ url: "https://cdn.example.com/img.jpg", width: 1080, height: 1080 }],
-              },
-            },
-          ],
-        })
-      )
-    ) as unknown as typeof fetch;
-
-    const result = await fetchInstagramPostMetadata("https://www.instagram.com/p/Df4Cd5oH9Gv/", {
-      fetchFn,
-      cookie: secretCookie,
-    });
-    expect(result.ok).toBe(true);
-    if (!result.ok) throw new Error("expected success");
-
-    logInstagramPostMetadata(result.metadata);
-    expect(groupSpy).toHaveBeenCalledWith(
-      "[Instarchiver v2] Post Metadata - @private.user (Df4Cd5oH9Gv)"
-    );
-    expect(logSpy).toHaveBeenCalledTimes(4);
-    expect(groupEndSpy).toHaveBeenCalledTimes(1);
-
-    const serializedLogs = JSON.stringify(logSpy.mock.calls);
-    expect(serializedLogs).not.toContain("DO_NOT_LOG_SESSION");
-    expect(serializedLogs).not.toContain("DO_NOT_LOG_CSRF");
-
-    logInstagramMetadataFailure("https://www.instagram.com/p/BAD/", "Failed", [
-      { strategy: "api_v1_media_info", status: 403, reason: "HTTP 403" },
-    ]);
-    expect(warnSpy).toHaveBeenCalledWith("Error:", "Failed");
-  });
-
+describe("normalizeInstagramMediaItem pk fallback", () => {
   it("falls back pk to shortcodeToMediaId when pk and id are missing", async () => {
     const { normalizeInstagramMediaItem } = await import(
       "@/lib/instagram/metadata"

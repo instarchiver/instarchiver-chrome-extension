@@ -9,7 +9,7 @@ import {
 } from "@/lib/auth/storage";
 import { isAuthMessage } from "@/lib/auth/types";
 import { isAuthorizedArchiveSender } from "@/lib/posts/archive";
-import { isPostArchiveMessage } from "@/lib/posts/types";
+import { isPostArchiveMessage, isStoryArchiveMessage } from "@/lib/posts/types";
 
 export default defineBackground(() => {
   const sessionManager = createSessionManager({
@@ -37,16 +37,22 @@ export default defineBackground(() => {
 
   // Register listeners synchronously at top level so MV3 wakeups never miss events.
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (!isAuthMessage(message) && !isPostArchiveMessage(message)) {
+    if (
+      !isAuthMessage(message) &&
+      !isPostArchiveMessage(message) &&
+      !isStoryArchiveMessage(message)
+    ) {
       return;
     }
 
     const handle = async () => {
-      if (isPostArchiveMessage(message)) {
+      if (isPostArchiveMessage(message) || isStoryArchiveMessage(message)) {
         if (!isAuthorizedArchiveSender(sender, browser.runtime.id)) {
           return { ok: false, error: "Unauthorized sender." };
         }
-        return sessionManager.archivePost(message.url, message.raw);
+        return isPostArchiveMessage(message)
+          ? sessionManager.archivePost(message.url, message.raw)
+          : sessionManager.archiveStory(message.raw);
       }
 
       if (message.type === "AUTH_GET_STATUS") {

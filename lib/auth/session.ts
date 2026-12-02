@@ -6,7 +6,7 @@ import {
   refreshAccessToken,
 } from "../api/client";
 import { normalizeInstagramPostUrl } from "../instagram/url";
-import { archivePostRequest, mapArchiveError } from "../posts/archive";
+import { archivePostRequest, archiveStoryRequest, mapArchiveError } from "../posts/archive";
 import type { ArchivePostResponse } from "../posts/types";
 import { AUTH_PENDING_TTL_MS, EXTENSION_AUTH_PATH, validateAuthCallback } from "./handshake";
 import {
@@ -374,6 +374,31 @@ export function createSessionManager({
       validatedRaw = rawPayload;
     }
 
+    const mode = validatedRaw !== undefined ? "raw" : "url";
+    return runArchive(
+      `${mode}:${canonicalUrl}`,
+      (signal) => archivePostRequest(apiClient, canonicalUrl, signal, validatedRaw),
+      validatedRaw !== undefined
+    );
+  }
+
+  async function archiveStory(rawPayload: unknown): Promise<ArchivePostResponse> {
+    if (!isPlainObject(rawPayload)) {
+      return { ok: false, error: "Invalid raw story payload." };
+    }
+    return runArchive(
+      `story:${String(rawPayload.pk)}`,
+      (signal) => archiveStoryRequest(apiClient, rawPayload, signal),
+      true
+    );
+  }
+
+  /** Shares one in-flight request per key and drops results that land after a logout or re-login. */
+  async function runArchive(
+    dedupeKey: string,
+    send: (signal: AbortSignal) => Promise<void>,
+    hasRaw: boolean
+  ): Promise<ArchivePostResponse> {
     const current = await sessionStorage.getValue();
     if (!current?.tokens.access) {
       await syncStatusFromSession(null);
@@ -385,8 +410,7 @@ export function createSessionManager({
     }
 
     const startEpoch = sessionEpoch;
-    const mode = validatedRaw !== undefined ? "raw" : "url";
-    const key = `${startEpoch}:${mode}:${canonicalUrl}`;
+    const key = `${startEpoch}:${dedupeKey}`;
     const existing = inFlightArchives.get(key);
     if (existing) return existing;
 
@@ -397,12 +421,7 @@ export function createSessionManager({
     let promise!: Promise<ArchivePostResponse>;
     promise = (async (): Promise<ArchivePostResponse> => {
       try {
-        await archivePostRequest(
-          apiClient,
-          canonicalUrl,
-          controller.signal,
-          validatedRaw
-        );
+        await send(controller.signal);
         if (controller.signal.aborted || sessionEpoch !== startEpoch) {
           return {
             ok: false,
@@ -419,7 +438,7 @@ export function createSessionManager({
             error: "Session changed. Please sign in again.",
           };
         }
-        return mapArchiveError(error, validatedRaw !== undefined);
+        return mapArchiveError(error, hasRaw);
       } finally {
         activeArchiveControllers.delete(controller);
         stopKeepAliveIfIdle();
@@ -440,6 +459,7 @@ export function createSessionManager({
     syncAuthStatus,
     getAuthStatus,
     archivePost,
+    archiveStory,
     logout,
     refreshSession,
     handleTabRemoved,

@@ -75,21 +75,39 @@ function parseRetryAfterSeconds(raw: string | null | undefined): number | undefi
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-export async function archivePostRequest(
+export function archivePostRequest(
   apiClient: ReturnType<typeof createApiClient>,
   canonicalUrl: string,
   signal?: AbortSignal,
   raw?: Record<string, unknown>
 ): Promise<void> {
+  const payload = raw !== undefined ? { url: canonicalUrl, raw } : { url: canonicalUrl };
+  return postArchive(apiClient, "/instagram/posts/", payload, signal);
+}
+
+export function archiveStoryRequest(
+  apiClient: ReturnType<typeof createApiClient>,
+  raw: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<void> {
+  return postArchive(apiClient, "/instagram/stories/", { raw }, signal);
+}
+
+async function postArchive(
+  apiClient: ReturnType<typeof createApiClient>,
+  path: string,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<void> {
   let body: string;
   try {
-    body = JSON.stringify(raw !== undefined ? { url: canonicalUrl, raw } : { url: canonicalUrl });
+    body = JSON.stringify(payload);
   } catch {
-    throw new ApiError(400, "/instagram/posts/", { raw: ["Invalid raw post payload."] });
+    throw new ApiError(400, path, { raw: ["Invalid raw post payload."] });
   }
 
   try {
-    await apiClient.fetchJsonWithStatus<unknown>("/instagram/posts/", {
+    await apiClient.fetchJsonWithStatus<unknown>(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,

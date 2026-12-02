@@ -487,4 +487,27 @@ describe("createSessionManager", () => {
     await expect(urlPromise).resolves.toEqual({ ok: true });
     await expect(rawPromise).resolves.toEqual({ ok: true });
   });
+
+  it("posts story payloads to /instagram/stories/ and rejects non-object payloads", async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse({ id: 3, status: "pending" }, 202)
+    ) as unknown as typeof fetch;
+    const { manager } = setup({
+      initialSession: { tokens: { access: "a1", refresh: "r1" }, user: SAMPLE_USER },
+      fetchFn,
+    });
+
+    await expect(manager.archiveStory("bad")).resolves.toEqual({
+      ok: false,
+      error: "Invalid raw story payload.",
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const story = { pk: "4042413367862440740", productType: "story", mediaType: "image" };
+    await expect(manager.archiveStory(story)).resolves.toEqual({ ok: true });
+    const [url, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(String(url)).toBe("https://api.instarchiver.net/instagram/stories/");
+    expect((init as RequestInit).method).toBe("POST");
+    expect((init as RequestInit).body).toBe(JSON.stringify({ raw: story }));
+  });
 });

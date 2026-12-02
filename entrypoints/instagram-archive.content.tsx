@@ -16,9 +16,6 @@ import {
 import {
   fetchInstagramPostMetadata,
   fetchInstagramStoryMetadata,
-  logInstagramMetadataFailure,
-  logInstagramPostMetadata,
-  type InstagramPostMetadata,
 } from "@/lib/instagram/metadata";
 import { runProfileArchive, type PostArchiveStatus } from "@/lib/instagram/profile";
 import {
@@ -27,7 +24,11 @@ import {
   normalizeInstagramPostUrl,
   parseInstagramStoryUrl,
 } from "@/lib/instagram/url";
-import type { ArchivePostResponse } from "@/lib/posts/types";
+import type {
+  ArchivePostResponse,
+  PostArchiveMessage,
+  StoryArchiveMessage,
+} from "@/lib/posts/types";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
 import { applyPostBadge, clearPostBadges } from "./instagram-archive/post-badges";
 import {
@@ -77,7 +78,7 @@ export default defineContentScript({
     const store = createInstagramArchiveStore({
       inspectPostV2: (canonicalUrl, { isStale }) =>
         parseInstagramStoryUrl(canonicalUrl)
-          ? logStoryUrl(canonicalUrl)
+          ? archiveStoryUrl(canonicalUrl, isStale)
           : archivePostUrl(canonicalUrl, isStale),
       archiveProfile: (_username, { signal, onProgress }) => {
         resetPostBadges();
@@ -164,15 +165,18 @@ export default defineContentScript({
         return { ok: false, error: "Session changed." };
       }
 
-      const response = await sendArchive(canonicalUrl, result.metadata);
+      const { raw: _instagramRaw, ...raw } = result.metadata;
+      const response = await sendArchive({ type: "POST_ARCHIVE", url: canonicalUrl, raw });
       if (!response.ok) {
         return { ok: false, code: response.code, error: response.error };
       }
       return { ok: true, metadata: result.metadata };
     }
 
-    // shortcut: stories are only logged to the console, not sent to the backend yet.
-    async function logStoryUrl(storyUrl: string): Promise<V2InspectResult> {
+    async function archiveStoryUrl(
+      storyUrl: string,
+      isStale: () => boolean
+    ): Promise<V2InspectResult> {
       // The largest image or video on screen is the open story; its file name identifies it.
       const media = findMediaElement(document.body, 200, 200) as
         | HTMLImageElement
@@ -187,25 +191,29 @@ export default defineContentScript({
         visibleMediaUrls
       );
       if (!result.ok) {
-        logInstagramMetadataFailure(storyUrl, result.error, result.attempts);
         return { ok: false, error: result.error };
       }
-      logInstagramPostMetadata(result.metadata);
+
+      if (ctx.isInvalid || isStale()) {
+        return { ok: false, error: "Session changed." };
+      }
+
+      const { raw: _instagramRaw, ...raw } = result.metadata;
+      const response = await sendArchive({ type: "STORY_ARCHIVE", raw });
+      if (!response.ok) {
+        return { ok: false, code: response.code, error: response.error };
+      }
       return { ok: true, metadata: result.metadata };
     }
 
     async function sendArchive(
-      canonicalUrl: string,
-      metadata: InstagramPostMetadata
+      message: PostArchiveMessage | StoryArchiveMessage
     ): Promise<ArchivePostResponse> {
-      const { raw: _instagramRaw, ...rawPayload } = metadata;
       let response: ArchivePostResponse | undefined;
       try {
-        response = (await browser.runtime.sendMessage({
-          type: "POST_ARCHIVE",
-          url: canonicalUrl,
-          raw: rawPayload,
-        })) as ArchivePostResponse | undefined;
+        response = (await browser.runtime.sendMessage(message)) as
+          | ArchivePostResponse
+          | undefined;
       } catch {
         return { ok: false, error: "Extension was reloaded. Refresh the page and try again." };
       }

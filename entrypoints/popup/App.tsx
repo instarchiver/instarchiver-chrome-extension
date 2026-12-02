@@ -75,6 +75,7 @@ export default function App() {
         {isHydrating ? (
           <div
             className="h-28 animate-pulse rounded-xl border border-border bg-muted motion-reduce:animate-none"
+            role="status"
             aria-label="Loading account"
           />
         ) : user ? (

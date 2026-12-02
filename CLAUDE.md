@@ -19,10 +19,13 @@ npm run build      # production build into .output/
 npm run zip        # packaged zip for the store
 npm run compile    # type check (wxt prepare && tsc --noEmit)
 npm test           # wxt prepare && vitest run
+npm run lint       # biome lint (formatter is off)
 
 npx vitest run tests/archive.test.ts          # one file
 npx vitest run tests/archive.test.ts -t "name" # one test by name
 ```
+
+`npm install` points `core.hooksPath` at `.githooks/`, whose pre-commit hook lints staged files and runs `npm run compile`. `.github/workflows/ci.yml` runs lint, compile, test and build on every PR and on pushes to `master`.
 
 `.wxt/` must exist before vitest or tsc can resolve types and the `@/` alias; `npm install` (postinstall) and `npm test` run `wxt prepare` for you. Tests live in `tests/` only and run in Node with no browser APIs, so testable logic sits in `lib/` and takes its dependencies as arguments.
 

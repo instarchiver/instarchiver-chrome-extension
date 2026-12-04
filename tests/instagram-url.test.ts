@@ -31,6 +31,10 @@ describe("normalizeInstagramPostUrl", () => {
       "https://www.instagram.com/Alice.Example/p/AbC123/",
     ],
     [
+      "https://www.instagram.com/sofia1801_/p/AbC123/",
+      "https://www.instagram.com/sofia1801_/p/AbC123/",
+    ],
+    [
       "https://www.instagram.com/share/BA12345678/",
       "https://www.instagram.com/share/BA12345678/",
     ],
@@ -79,7 +83,23 @@ describe("normalizeInstagramPostUrl", () => {
 describe("validateInstagramUsername", () => {
   it("normalizes valid usernames and rejects reserved or malformed inputs", () => {
     expect(validateInstagramUsername(" @Alice.Doe_1 ")).toBe("alice.doe_1");
+    expect(validateInstagramUsername("sofia1801_")).toBe("sofia1801_");
+    expect(validateInstagramUsername("_sofia")).toBe("_sofia");
+    expect(validateInstagramUsername("_")).toBe("_");
+    expect(validateInstagramUsername("__")).toBe("__");
+    expect(validateInstagramUsername(`${"a".repeat(29)}_`)).toBe(`${"a".repeat(29)}_`);
+    expect(validateInstagramUsername("_".repeat(30))).toBe("_".repeat(30));
+
     expect(validateInstagramUsername("alice..bob")).toBeNull();
+    expect(validateInstagramUsername("_.._")).toBeNull();
+    expect(validateInstagramUsername("a.._")).toBeNull();
+    expect(validateInstagramUsername(".alice")).toBeNull();
+    expect(validateInstagramUsername("alice.")).toBeNull();
+    expect(validateInstagramUsername(".")).toBeNull();
+    expect(validateInstagramUsername("_.")).toBeNull();
+    expect(validateInstagramUsername("._")).toBeNull();
+    expect(validateInstagramUsername(`${"a".repeat(30)}_`)).toBeNull();
+    expect(validateInstagramUsername("_".repeat(31))).toBeNull();
     expect(validateInstagramUsername("explore")).toBeNull();
     expect(validateInstagramUsername("../admin")).toBeNull();
   });
@@ -89,6 +109,8 @@ describe("extractInstagramProfileUsername", () => {
   it("returns the username only for profile root pages", () => {
     expect(extractInstagramProfileUsername("https://www.instagram.com/Alice.Doe/")).toBe("alice.doe");
     expect(extractInstagramProfileUsername("https://instagram.com/alice?hl=en")).toBe("alice");
+    expect(extractInstagramProfileUsername("https://www.instagram.com/sofia1801_/")).toBe("sofia1801_");
+    expect(extractInstagramProfileUsername("https://www.instagram.com/_sofia/")).toBe("_sofia");
     expect(extractInstagramProfileUsername("https://www.instagram.com/p/AbC123/")).toBeNull();
     expect(extractInstagramProfileUsername("https://www.instagram.com/alice/reels/")).toBeNull();
     expect(extractInstagramProfileUsername("https://www.instagram.com/explore/")).toBeNull();
@@ -116,6 +138,7 @@ describe("extractInstagramShortcode", () => {
     ["https://m.instagram.com/reels/Cx1a2b3c/", "Cx1a2b3c"],
     ["https://instagr.am/tv/TV_99/", "TV_99"],
     ["https://www.instagram.com/alice.doe/p/AbC123_-/", "AbC123_-"],
+    ["https://www.instagram.com/sofia1801_/p/AbC123/", "AbC123"],
     ["https://www.instagram.com/p/C9xYz123456ABCDEFGHIJKLMN_1234567890/", "C9xYz123456ABCDEFGHIJKLMN_1234567890"],
   ])("extracts shortcode from %s -> %s", (input, expected) => {
     expect(extractInstagramShortcode(input)).toBe(expected);

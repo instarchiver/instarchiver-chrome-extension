@@ -25,7 +25,7 @@ export const RESERVED_INSTAGRAM_SEGMENTS = new Set([
   "highlights",
 ]);
 
-export const INSTAGRAM_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9])?$/;
+export const INSTAGRAM_USERNAME_RE = /^(?!.*\.\.)[A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?$/;
 
 const MAX_RAW_URL_LENGTH = 8192;
 const MAX_CANONICAL_URL_LENGTH = 2048;

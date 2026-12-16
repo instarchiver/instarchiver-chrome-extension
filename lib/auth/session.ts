@@ -386,8 +386,13 @@ export function createSessionManager({
     if (!isPlainObject(rawPayload)) {
       return { ok: false, error: "Invalid raw story payload." };
     }
+    const rawPk =
+      typeof rawPayload.pk === "string" || typeof rawPayload.pk === "number"
+        ? String(rawPayload.pk)
+        : "";
+    const dedupePk = rawPk.split("_", 1)[0] || rawPk;
     return runArchive(
-      `story:${String(rawPayload.pk)}`,
+      `story:${dedupePk}`,
       (signal) => archiveStoryRequest(apiClient, rawPayload, signal),
       true
     );

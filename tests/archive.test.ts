@@ -6,7 +6,11 @@ import {
   mapArchiveError,
   POST_ARCHIVE_TIMEOUT_MS,
 } from "@/lib/posts/archive";
-import { createInstagramArchiveStore } from "@/entrypoints/instagram-archive/store";
+import {
+  createInstagramArchiveStore,
+  IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS,
+  STORY_AUTO_ARCHIVE_DELAY_MS,
+} from "@/entrypoints/instagram-archive/store";
 
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -412,5 +416,431 @@ describe("createInstagramArchiveStore", () => {
       metadata: sampleMetadata,
     });
     store.dispose();
+  });
+
+  function makeStoryMetadata(url: string, pk = "111") {
+    return {
+      source: "api_v1_media_info" as const,
+      fetchedAt: "2026-12-16T00:00:00.000Z",
+      url,
+      id: pk,
+      pk,
+      shortcode: null,
+      mediaType: "image" as const,
+      productType: "story",
+      isPrivateAccount: false,
+      takenAt: 1_733_700_000,
+      takenAtIso: "2024-12-09T00:40:00.000Z",
+      caption: null,
+      accessibilityCaption: null,
+      owner: {
+        id: "9",
+        username: "alice",
+        fullName: null,
+        isPrivate: false,
+        isVerified: false,
+        profilePicUrl: null,
+      },
+      coauthors: [],
+      metrics: {
+        likeCount: null,
+        commentCount: null,
+        playCount: null,
+        viewCount: null,
+        reshareCount: null,
+      },
+      dimensions: { width: 1080, height: 1920 },
+      location: null,
+      music: null,
+      taggedUsers: [],
+      media: [],
+      raw: {},
+    };
+  }
+
+  it("auto-archives mediaId story URLs after settle delay when authenticated and visible, and ignores non-story routes", async () => {
+    vi.useFakeTimers();
+    const storyUrl1 = "https://www.instagram.com/stories/alice/111/";
+    const storyUrl2 = "https://www.instagram.com/stories/alice/222/";
+    const storyUrl3 = "https://www.instagram.com/stories/alice/333/";
+    const inspectPostV2 = vi.fn(async (url: string) => ({
+      ok: true as const,
+      metadata: makeStoryMetadata(url),
+    }));
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+      initialPageVisible: false,
+    });
+
+    // Unauthenticated + hidden tab: does not trigger on story URL.
+    store.setCurrentUrl(storyUrl1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+
+    // Auth hydrates while tab is still hidden: still waits until visible.
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+
+    // Non-story URLs never auto-archive even when authenticated and visible.
+    store.setPageVisible(true);
+    for (const nonStoryUrl of [
+      "https://www.instagram.com/p/AbC/",
+      "https://www.instagram.com/reel/AbC/",
+      "https://www.instagram.com/stories/highlights/123/",
+    ]) {
+      store.setCurrentUrl(nonStoryUrl);
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    store.setCurrentUrl(null);
+    store.setProfileUsername("alice");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+
+    // Opening a story while signed in and visible auto-archives after settle delay.
+    store.setProfileUsername(null);
+    store.setCurrentUrl(storyUrl1);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS - 1);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+    expect(inspectPostV2).toHaveBeenLastCalledWith(storyUrl1, expect.any(Object));
+    expect(store.getSnapshot().v2State.status).toBe("success");
+
+    // Rapidly skipping through storyUrl2 cancels its timer and only archives storyUrl3.
+    store.setCurrentUrl(storyUrl2);
+    await vi.advanceTimersByTimeAsync(100);
+    store.setCurrentUrl(storyUrl3);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+    expect(inspectPostV2).toHaveBeenLastCalledWith(storyUrl3, expect.any(Object));
+
+    // Revisiting an already-archived mediaId story does not re-trigger auto-archive.
+    store.setCurrentUrl(storyUrl1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+
+  it("does not re-trigger auto-archive after clearV2Error + visibility toggle, while allowing manual retry", async () => {
+    vi.useFakeTimers();
+    const storyUrl = "https://www.instagram.com/stories/alice/111/";
+    const inspectPostV2 = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false as const, error: "Temporary failure" })
+      .mockResolvedValueOnce({ ok: true as const, metadata: makeStoryMetadata(storyUrl) });
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl(storyUrl);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(store.getSnapshot().v2State).toEqual({
+      status: "error",
+      error: "Temporary failure",
+    });
+
+    store.clearV2Error(storyUrl);
+    store.setPageVisible(false);
+    store.setPageVisible(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+
+    // Manual retry still works.
+    await store.inspectUrlV2(storyUrl);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+    expect(store.getSnapshot().v2State.status).toBe("success");
+    store.dispose();
+  });
+
+  it("handles id-less story settle delay, replaceState dedupe, and stale completion cleanup", async () => {
+    vi.useFakeTimers();
+    const idlessUrl = "https://www.instagram.com/stories/alice/";
+    const resolvedUrl = "https://www.instagram.com/stories/alice/111/";
+    const otherStoryUrl = "https://www.instagram.com/stories/alice/222/";
+
+    let resolveIdless!: (res: { ok: true; metadata: ReturnType<typeof makeStoryMetadata> }) => void;
+    let resolveStale!: (res: { ok: true; metadata: ReturnType<typeof makeStoryMetadata> }) => void;
+
+    const inspectPostV2 = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveIdless = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        ok: true as const,
+        metadata: makeStoryMetadata(otherStoryUrl, "222"),
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStale = resolve;
+          })
+      );
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl(idlessUrl);
+
+    // Duplicate syncAuthStatus with same user must not reset the pending id-less timer.
+    await vi.advanceTimersByTimeAsync(500);
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    await vi.advanceTimersByTimeAsync(IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS - 500 - 1);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+    expect(inspectPostV2).toHaveBeenLastCalledWith(idlessUrl, expect.any(Object));
+
+    // If Instagram replaceStates to resolvedUrl while id-less is in flight, resolving id-less caches resolvedUrl and cancels duplicate timer.
+    store.setCurrentUrl(resolvedUrl);
+    resolveIdless({ ok: true, metadata: makeStoryMetadata(resolvedUrl, "111") });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot().v2State.status).toBe("success");
+
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS + 100);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+
+    // Leaving and revisiting idlessUrl starts fresh instead of showing stale OK.
+    store.setCurrentUrl(otherStoryUrl);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+
+    store.setCurrentUrl(idlessUrl);
+    expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
+
+    // Stale id-less completion after navigating to non-story URL does not repopulate idlessUrl.
+    await vi.advanceTimersByTimeAsync(IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(3);
+    store.setCurrentUrl("https://www.instagram.com/");
+    resolveStale({ ok: true, metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/333/", "333") });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    store.setCurrentUrl(idlessUrl);
+    expect(store.getSnapshot().v2State).toEqual({ status: "idle" });
+    store.dispose();
+  });
+
+  it("cancels id-less timer when replaced by mediaId URL before firing and preserves in-flight resolved URL state", async () => {
+    vi.useFakeTimers();
+    const idlessUrl = "https://www.instagram.com/stories/alice/";
+    const resolvedUrl = "https://www.instagram.com/stories/alice/111/";
+
+    let resolveIdless!: (res: { ok: true; metadata: ReturnType<typeof makeStoryMetadata> }) => void;
+    let resolveMedia!: (res: { ok: false; error: string }) => void;
+
+    const inspectPostV2 = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true as const, metadata: makeStoryMetadata(resolvedUrl, "111") })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveIdless = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveMedia = resolve;
+          })
+      );
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl(idlessUrl);
+    await vi.advanceTimersByTimeAsync(200);
+
+    // Replace before id-less fires: only resolvedUrl runs.
+    store.setCurrentUrl(resolvedUrl);
+    await vi.advanceTimersByTimeAsync(IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+    expect(inspectPostV2).toHaveBeenCalledWith(resolvedUrl, expect.any(Object));
+
+    // When id-less finishes after resolvedUrl is already in flight, it must not clobber loading state.
+    const bobIdless = "https://www.instagram.com/stories/bob/";
+    const bobMedia = "https://www.instagram.com/stories/bob/222/";
+    store.setCurrentUrl(bobIdless);
+    await vi.advanceTimersByTimeAsync(IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS);
+    store.setCurrentUrl(bobMedia);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(store.getSnapshot().v2State).toEqual({ status: "loading" });
+
+    resolveIdless({ ok: true, metadata: makeStoryMetadata(bobMedia, "222") });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot().v2State).toEqual({ status: "loading" });
+
+    resolveMedia({ ok: false, error: "Backend error" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot().v2State).toEqual({ status: "error", error: "Backend error" });
+    store.dispose();
+  });
+
+  it("enforces rate-limit cooldown, quota pause, session-expired pause, consecutive failure pause, and dispose guard", async () => {
+    vi.useFakeTimers();
+    let resolveOlder!: (res: { ok: true; metadata: ReturnType<typeof makeStoryMetadata> }) => void;
+    let resolveNewer!: (res: {
+      ok: false;
+      code: "RATE_LIMITED";
+      retryAfterSeconds: number;
+      error: string;
+    }) => void;
+
+    const inspectPostV2 = vi
+      .fn()
+      // 1 & 2: out-of-order older ok vs newer 429 with retryAfterSeconds=30
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOlder = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNewer = resolve;
+          })
+      )
+      // 3: after 30s cooldown, succeeds
+      .mockResolvedValueOnce({
+        ok: true as const,
+        metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/3/", "3"),
+      })
+      // 4: 429 without retryAfterSeconds (24h quota pause)
+      .mockResolvedValueOnce({
+        ok: false as const,
+        code: "RATE_LIMITED" as const,
+        error: "Daily limit reached",
+      })
+      // 5: manual retry clears quota pause
+      .mockResolvedValueOnce({
+        ok: true as const,
+        metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/4/", "4"),
+      })
+      // 6..10: 5 consecutive errors pause auto-archive
+      .mockResolvedValueOnce({ ok: false as const, error: "err 1" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 2" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 3" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 4" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 5" })
+      // 11: manual retry clears failure pause
+      .mockResolvedValueOnce({
+        ok: true as const,
+        metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/10/", "10"),
+      })
+      // 12: SESSION_EXPIRED pauses auto-archive immediately
+      .mockResolvedValueOnce({
+        ok: false as const,
+        code: "SESSION_EXPIRED" as const,
+        error: "Forbidden",
+      });
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+
+    // Start story 1, advance to story 2 before story 1 finishes.
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/1/");
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/2/");
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+
+    // Story 2 hits 429 (30s); story 1 then resolves ok out-of-order and must NOT wipe cooldown.
+    resolveNewer({
+      ok: false,
+      code: "RATE_LIMITED",
+      retryAfterSeconds: 30,
+      error: "Too many requests",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    resolveOlder({
+      ok: true,
+      metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/1/", "1"),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/3/");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+
+    // After 30s cooldown, navigating triggers auto-archive again (call #3).
+    await vi.advanceTimersByTimeAsync(20_000);
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/30/");
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(3);
+
+    // Call #4: 429 without retryAfterSeconds pauses indefinitely until manual success or auth change.
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/4/");
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(4);
+
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/5/");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(4);
+
+    // Manual retry succeeds (#5) and lifts pause.
+    await store.inspectUrlV2("https://www.instagram.com/stories/alice/4/");
+    expect(inspectPostV2).toHaveBeenCalledTimes(5);
+
+    // Calls #6..#10: 5 consecutive failures pause auto-archive.
+    for (let i = 6; i <= 10; i += 1) {
+      store.setCurrentUrl(`https://www.instagram.com/stories/alice/${i}/`);
+      await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    }
+    expect(inspectPostV2).toHaveBeenCalledTimes(10);
+
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/11/");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(10);
+
+    // Manual success (#11) resets failure counter.
+    await store.inspectUrlV2("https://www.instagram.com/stories/alice/10/");
+    expect(inspectPostV2).toHaveBeenCalledTimes(11);
+
+    // Call #12: SESSION_EXPIRED pauses auto-archive immediately even without authStorage event.
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/12/");
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(12);
+    expect(store.getSnapshot().sessionExpiredNotice).toBe(
+      "Session expired. Open Instarchiver to sign in again."
+    );
+
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/13/");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(12);
+
+    // Re-login clears pause, and dispose() stops all future scheduling.
+    store.syncAuthStatus({ authenticated: true, userId: 99 });
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/14/");
+    store.dispose();
+    store.setPageVisible(false);
+    store.setPageVisible(true);
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/15/");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(12);
   });
 });

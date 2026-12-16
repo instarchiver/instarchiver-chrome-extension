@@ -118,7 +118,13 @@ export interface MetadataAttempt {
 
 export type InstagramMetadataFetchResult =
   | { ok: true; metadata: InstagramPostMetadata }
-  | { ok: false; error: string; attempts: MetadataAttempt[] };
+  | {
+      ok: false;
+      code?: "RATE_LIMITED";
+      retryAfterSeconds?: number;
+      error: string;
+      attempts: MetadataAttempt[];
+    };
 
 export interface FetchMetadataDeps {
   fetchFn?: typeof fetch;
@@ -981,6 +987,12 @@ function mediaFileName(url: string): string | null {
   }
 }
 
+function parseRetryAfterSeconds(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 /**
  * Fetches a story's metadata. With a media id in the URL it reads that media
  * directly. Without one, it loads the user's active stories and picks the one
@@ -1001,6 +1013,7 @@ export async function fetchInstagramStoryMetadata(
     deps.origin && ALLOWED_INSTAGRAM_ORIGINS.has(deps.origin) ? deps.origin : DEFAULT_IG_ORIGIN;
   const headers = buildInstagramHeaders(deps.cookie ?? "", deps.doc);
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rateLimit: { hit: boolean; retryAfterSeconds?: number } = { hit: false };
   const getJson = async (path: string): Promise<unknown> => {
     const res = await fetchFn(`${origin}${path}`, {
       method: "GET",
@@ -1008,7 +1021,13 @@ export async function fetchInstagramStoryMetadata(
       headers,
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 429) {
+        rateLimit.hit = true;
+        rateLimit.retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
     return parseInstagramJson(await res.text());
   };
 
@@ -1048,10 +1067,11 @@ export async function fetchInstagramStoryMetadata(
 
     if (item) {
       const pk = asString(item.pk);
+      const numericPk = pk ? /^(\d{1,25})(?:_\d{1,25})?$/.exec(pk)?.[1] ?? null : null;
       return {
         ok: true,
         metadata: normalizeInstagramMediaItem(item, {
-          url: pk ? `https://www.instagram.com/stories/${story.username}/${pk}/` : story.url,
+          url: numericPk ? `https://www.instagram.com/stories/${story.username}/${numericPk}/` : story.url,
           source: strategy,
         }),
       };
@@ -1062,6 +1082,14 @@ export async function fetchInstagramStoryMetadata(
 
   return {
     ok: false,
+    ...(rateLimit.hit
+      ? {
+          code: "RATE_LIMITED" as const,
+          ...(rateLimit.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: rateLimit.retryAfterSeconds }
+            : {}),
+        }
+      : {}),
     error: story.mediaId
       ? "Could not fetch story metadata. The story may have expired or be unavailable."
       : "Could not tell which story is showing. Go to the next story and try again.",

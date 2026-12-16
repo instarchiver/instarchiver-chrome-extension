@@ -2,6 +2,7 @@ import type { AuthStatus } from "@/lib/auth/types";
 import type { HoverPostTarget } from "@/lib/instagram/hover";
 import type { InstagramPostMetadata } from "@/lib/instagram/metadata";
 import type { ProfileArchiveCounts, ProfileArchiveResult } from "@/lib/instagram/profile";
+import { parseInstagramStoryUrl } from "@/lib/instagram/url";
 import type { ArchivePostErrorCode } from "@/lib/posts/types";
 
 export type UrlV2State =
@@ -12,7 +13,7 @@ export type UrlV2State =
 
 export type V2InspectResult =
   | { ok: true; metadata: InstagramPostMetadata }
-  | { ok: false; code?: ArchivePostErrorCode; error: string };
+  | { ok: false; code?: ArchivePostErrorCode; retryAfterSeconds?: number; error: string };
 
 export interface V2InspectContext {
   isStale: () => boolean;
@@ -46,12 +47,16 @@ const EMPTY_COUNTS: ProfileArchiveCounts = {
 };
 
 export const SESSION_EXPIRED_NOTICE_MS = 5_000;
+export const STORY_AUTO_ARCHIVE_DELAY_MS = 350;
+export const IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS = 750;
+const MAX_CONSECUTIVE_AUTO_STORY_FAILURES = 5;
 const SESSION_EXPIRED_MESSAGE = "Session expired. Open Instarchiver to sign in again.";
 
 export function createInstagramArchiveStore({
   inspectPostV2,
   archiveProfile,
   onVisibilityChange,
+  initialPageVisible = true,
 }: {
   inspectPostV2: (
     canonicalUrl: string,
@@ -62,13 +67,23 @@ export function createInstagramArchiveStore({
     context: ProfileArchiveContext
   ) => Promise<ProfileArchiveResult>;
   onVisibilityChange?: () => void;
+  initialPageVisible?: boolean;
 }) {
   let currentUrl: string | null = null;
   let hoverTarget: HoverPostTarget | null = null;
+  let isAuthenticated = false;
   let activeUserId: number | null = null;
   let authGeneration = 0;
+  let pageVisible = initialPageVisible;
+  let isDisposed = false;
   let v2ByUrl: Record<string, UrlV2State> = {};
   const inFlightV2Urls = new Map<string, number>();
+  const autoAttemptedStoryUrls = new Set<string>();
+  let storyAutoTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoArchivePaused = false;
+  let autoArchivePausedUntil = 0;
+  let autoArchivePauseEpoch = 0;
+  let consecutiveAutoFailures = 0;
   let sessionExpiredNotice: string | null = null;
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let profileUsername: string | null = null;
@@ -133,10 +148,93 @@ export function createInstagramArchiveStore({
     }, SESSION_EXPIRED_NOTICE_MS);
   }
 
+  function isIdlessStoryUrl(url: string | null): boolean {
+    return url !== null && parseInstagramStoryUrl(url)?.mediaId === null;
+  }
+
+  function dropIdlessStoryState(
+    map: Record<string, UrlV2State>,
+    url: string | null
+  ): Record<string, UrlV2State> {
+    if (url === null || !isIdlessStoryUrl(url) || !(url in map)) return map;
+    const { [url]: _removed, ...rest } = map;
+    return rest;
+  }
+
+  function cancelStoryAutoTimer() {
+    if (storyAutoTimer !== null) {
+      clearTimeout(storyAutoTimer);
+      storyAutoTimer = null;
+    }
+  }
+
+  function resetAutoArchiveGuards() {
+    autoArchivePaused = false;
+    autoArchivePausedUntil = 0;
+    consecutiveAutoFailures = 0;
+  }
+
+  function scheduleStoryAutoArchive() {
+    cancelStoryAutoTimer();
+    if (isDisposed || !isAuthenticated || !pageVisible || !currentUrl) return;
+    if (autoArchivePaused || Date.now() < autoArchivePausedUntil) return;
+
+    const story = parseInstagramStoryUrl(currentUrl);
+    if (!story) return;
+    if (inFlightV2Urls.has(currentUrl) || autoAttemptedStoryUrls.has(currentUrl)) return;
+    const existing = v2ByUrl[currentUrl];
+    if (existing && existing.status !== "idle") return;
+
+    const targetUrl = currentUrl;
+    const targetGen = authGeneration;
+    const delayMs =
+      story.mediaId !== null ? STORY_AUTO_ARCHIVE_DELAY_MS : IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS;
+
+    storyAutoTimer = setTimeout(() => {
+      storyAutoTimer = null;
+      if (
+        isDisposed ||
+        !isAuthenticated ||
+        !pageVisible ||
+        authGeneration !== targetGen ||
+        currentUrl !== targetUrl
+      ) {
+        return;
+      }
+      if (autoArchivePaused || Date.now() < autoArchivePausedUntil) return;
+      if (inFlightV2Urls.has(targetUrl) || autoAttemptedStoryUrls.has(targetUrl)) return;
+      const state = v2ByUrl[targetUrl];
+      if (state && state.status !== "idle") return;
+
+      autoAttemptedStoryUrls.add(targetUrl);
+      void runInspectUrlV2(targetUrl, true);
+    }, delayMs);
+  }
+
+  function setPageVisible(visible: boolean) {
+    if (isDisposed || pageVisible === visible) return;
+    pageVisible = visible;
+    if (!visible) {
+      cancelStoryAutoTimer();
+    } else {
+      scheduleStoryAutoArchive();
+    }
+  }
+
   function setCurrentUrl(nextUrl: string | null) {
     if (currentUrl === nextUrl) return;
+    cancelStoryAutoTimer();
+    if (isIdlessStoryUrl(currentUrl) && currentUrl !== null) {
+      v2ByUrl = dropIdlessStoryState(v2ByUrl, currentUrl);
+      autoAttemptedStoryUrls.delete(currentUrl);
+    }
+    if (nextUrl !== null && !inFlightV2Urls.has(nextUrl) && isIdlessStoryUrl(nextUrl)) {
+      v2ByUrl = dropIdlessStoryState(v2ByUrl, nextUrl);
+      autoAttemptedStoryUrls.delete(nextUrl);
+    }
     currentUrl = nextUrl;
     notify();
+    scheduleStoryAutoArchive();
   }
 
   function cancelProfileArchive() {
@@ -221,19 +319,31 @@ export function createInstagramArchiveStore({
   }
 
   function syncAuthStatus(status: AuthStatus) {
-    if (!status.authenticated || status.userId !== activeUserId) {
+    const nextUserId = status.authenticated ? status.userId : null;
+    const unchanged = status.authenticated === isAuthenticated && nextUserId === activeUserId;
+    if (unchanged && !(status.authenticated && sessionExpiredNotice !== null)) {
+      return;
+    }
+
+    if (!status.authenticated || nextUserId !== activeUserId) {
+      cancelStoryAutoTimer();
       authGeneration += 1;
       v2ByUrl = {};
       inFlightV2Urls.clear();
+      autoAttemptedStoryUrls.clear();
+      autoArchivePauseEpoch += 1;
+      resetAutoArchiveGuards();
       hoverTarget = null;
       cancelProfileArchive();
     }
-    activeUserId = status.authenticated ? status.userId : null;
+    isAuthenticated = status.authenticated;
+    activeUserId = nextUserId;
     if (status.authenticated && sessionExpiredNotice !== null) {
       clearNoticeTimer();
       sessionExpiredNotice = null;
     }
     notify();
+    scheduleStoryAutoArchive();
   }
 
   function clearV2Error(url: string) {
@@ -243,11 +353,29 @@ export function createInstagramArchiveStore({
     }
   }
 
-  async function inspectUrlV2(url: string) {
+  function recordAutoFailure() {
+    consecutiveAutoFailures += 1;
+    if (consecutiveAutoFailures >= MAX_CONSECUTIVE_AUTO_STORY_FAILURES) {
+      autoArchivePauseEpoch += 1;
+      autoArchivePaused = true;
+      cancelStoryAutoTimer();
+    }
+  }
+
+  async function runInspectUrlV2(url: string, auto: boolean) {
     if (inFlightV2Urls.has(url)) return;
 
+    if (url === currentUrl) {
+      cancelStoryAutoTimer();
+    }
+    if (parseInstagramStoryUrl(url) !== null) {
+      autoAttemptedStoryUrls.add(url);
+    }
+
+    const idlessStory = isIdlessStoryUrl(url);
     const requestUserId = activeUserId;
     const requestGen = authGeneration;
+    const requestPauseEpoch = autoArchivePauseEpoch;
     inFlightV2Urls.set(url, requestGen);
     v2ByUrl = { ...v2ByUrl, [url]: { status: "loading" } };
     notify();
@@ -256,11 +384,19 @@ export function createInstagramArchiveStore({
       const result = await inspectPostV2(url, { isStale: () => authGeneration !== requestGen });
 
       if (!result.ok && result.code === "SESSION_EXPIRED") {
+        if (authGeneration === requestGen) {
+          autoArchivePauseEpoch += 1;
+          autoArchivePaused = true;
+          cancelStoryAutoTimer();
+        }
         if (
           activeUserId === requestUserId ||
           (requestUserId !== null && activeUserId === null)
         ) {
-          v2ByUrl = { ...v2ByUrl, [url]: { status: "idle" } };
+          v2ByUrl =
+            idlessStory && currentUrl !== url
+              ? dropIdlessStoryState(v2ByUrl, url)
+              : { ...v2ByUrl, [url]: { status: "idle" } };
           showSessionExpiredNotice(SESSION_EXPIRED_MESSAGE);
         }
         return;
@@ -271,11 +407,55 @@ export function createInstagramArchiveStore({
       }
 
       if (result.ok) {
+        if (!auto || requestPauseEpoch === autoArchivePauseEpoch) {
+          resetAutoArchiveGuards();
+        }
+        if (idlessStory) {
+          const resolvedStory = parseInstagramStoryUrl(result.metadata.url);
+          if (resolvedStory?.mediaId) {
+            autoAttemptedStoryUrls.add(resolvedStory.url);
+            if (currentUrl === resolvedStory.url) {
+              cancelStoryAutoTimer();
+            }
+            if (
+              !inFlightV2Urls.has(resolvedStory.url) &&
+              v2ByUrl[resolvedStory.url]?.status !== "success"
+            ) {
+              v2ByUrl = {
+                ...v2ByUrl,
+                [resolvedStory.url]: { status: "success", metadata: result.metadata },
+              };
+              if (currentUrl === resolvedStory.url) {
+                notify();
+              }
+            }
+          }
+          if (currentUrl !== url) {
+            return;
+          }
+        }
         v2ByUrl = {
           ...v2ByUrl,
           [url]: { status: "success", metadata: result.metadata },
         };
       } else {
+        if (result.code === "RATE_LIMITED") {
+          autoArchivePauseEpoch += 1;
+          cancelStoryAutoTimer();
+          if (result.retryAfterSeconds !== undefined && result.retryAfterSeconds > 0) {
+            autoArchivePausedUntil = Math.max(
+              autoArchivePausedUntil,
+              Date.now() + result.retryAfterSeconds * 1000
+            );
+          } else {
+            autoArchivePaused = true;
+          }
+        } else if (auto) {
+          recordAutoFailure();
+        }
+        if (idlessStory && currentUrl !== url) {
+          return;
+        }
         v2ByUrl = {
           ...v2ByUrl,
           [url]: { status: "error", error: result.error },
@@ -284,6 +464,10 @@ export function createInstagramArchiveStore({
       notify();
     } catch (error) {
       if (authGeneration !== requestGen || activeUserId !== requestUserId) return;
+      if (auto) {
+        recordAutoFailure();
+      }
+      if (idlessStory && currentUrl !== url) return;
       v2ByUrl = {
         ...v2ByUrl,
         [url]: {
@@ -299,6 +483,10 @@ export function createInstagramArchiveStore({
     }
   }
 
+  function inspectUrlV2(url: string) {
+    return runInspectUrlV2(url, false);
+  }
+
   function subscribe(listener: () => void): () => void {
     listeners.add(listener);
     return () => {
@@ -311,7 +499,9 @@ export function createInstagramArchiveStore({
   }
 
   function dispose() {
+    isDisposed = true;
     authGeneration += 1;
+    cancelStoryAutoTimer();
     clearNoticeTimer();
     cancelProfileArchive();
     listeners.clear();
@@ -321,6 +511,7 @@ export function createInstagramArchiveStore({
     subscribe,
     getSnapshot,
     setCurrentUrl,
+    setPageVisible,
     setHoverTarget,
     syncAuthStatus,
     clearV2Error,

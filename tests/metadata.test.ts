@@ -444,6 +444,76 @@ describe("fetchInstagramStoryMetadata", () => {
     expect(result.metadata.source).toBe("api_v1_reels_media");
     expect(result.metadata.url).toBe("https://www.instagram.com/stories/alice/222/");
   });
+
+  it("strips userId suffix from pk in resolved story metadata.url", async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels: {
+              "9": {
+                items: [
+                  {
+                    pk: "3512345678901234567_999",
+                    user: { pk: "9", username: "alice" },
+                    image_versions2: {
+                      candidates: [
+                        { url: "https://cdn.example.com/v/t51/suffixed_n.jpg", width: 1080, height: 1920 },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      ["https://cdn.example.com/v/t51/suffixed_n.jpg"]
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.url).toBe(
+      "https://www.instagram.com/stories/alice/3512345678901234567/"
+    );
+  });
+
+  it("propagates Instagram HTTP 429 as RATE_LIMITED with optional Retry-After", async () => {
+    const withRetryAfter = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429, headers: { "Retry-After": "45" } })
+    ) as unknown as typeof fetch;
+
+    const r1 = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/111/",
+      { fetchFn: withRetryAfter }
+    );
+    expect(r1.ok).toBe(false);
+    if (r1.ok) throw new Error("expected failure");
+    expect(r1.code).toBe("RATE_LIMITED");
+    expect(r1.retryAfterSeconds).toBe(45);
+
+    const withoutRetryAfter = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429 })
+    ) as unknown as typeof fetch;
+
+    const r2 = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/111/",
+      { fetchFn: withoutRetryAfter }
+    );
+    expect(r2.ok).toBe(false);
+    if (r2.ok) throw new Error("expected failure");
+    expect(r2.code).toBe("RATE_LIMITED");
+    expect(r2.retryAfterSeconds).toBeUndefined();
+  });
 });
 
 describe("normalizeInstagramMediaItem pk fallback", () => {

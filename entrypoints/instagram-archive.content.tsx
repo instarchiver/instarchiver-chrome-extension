@@ -105,6 +105,7 @@ export default defineContentScript({
       onVisibilityChange: () => {
         void reconcileUi();
       },
+      initialPageVisible: document.visibilityState === "visible",
     });
     store.setCurrentUrl(currentPostUrl);
     store.setProfileUsername(currentProfileUsername);
@@ -168,7 +169,12 @@ export default defineContentScript({
       const { raw: _instagramRaw, ...raw } = result.metadata;
       const response = await sendArchive({ type: "POST_ARCHIVE", url: canonicalUrl, raw });
       if (!response.ok) {
-        return { ok: false, code: response.code, error: response.error };
+        return {
+          ok: false,
+          code: response.code,
+          retryAfterSeconds: response.retryAfterSeconds,
+          error: response.error,
+        };
       }
       return { ok: true, metadata: result.metadata };
     }
@@ -177,21 +183,31 @@ export default defineContentScript({
       storyUrl: string,
       isStale: () => boolean
     ): Promise<V2InspectResult> {
-      // The largest image or video on screen is the open story; its file name identifies it.
-      const media = findMediaElement(document.body, 200, 200) as
-        | HTMLImageElement
-        | HTMLVideoElement
-        | null;
-      const visibleMediaUrls = media
-        ? [media.currentSrc, media instanceof HTMLVideoElement ? media.poster : ""]
-        : [];
+      let visibleMediaUrls: string[] = [];
+      if (parseInstagramStoryUrl(storyUrl)?.mediaId === null && document.body) {
+        // The largest image or video on screen is the open story; its file name identifies it.
+        const media = findMediaElement(document.body, 200, 200) as
+          | HTMLImageElement
+          | HTMLVideoElement
+          | null;
+        visibleMediaUrls = media
+          ? [media.currentSrc, media instanceof HTMLVideoElement ? media.poster : ""]
+          : [];
+      }
       const result = await fetchInstagramStoryMetadata(
         storyUrl,
         { origin: window.location.origin, cookie: document.cookie, doc: document },
         visibleMediaUrls
       );
       if (!result.ok) {
-        return { ok: false, error: result.error };
+        return {
+          ok: false,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: result.retryAfterSeconds }
+            : {}),
+          error: result.error,
+        };
       }
 
       if (ctx.isInvalid || isStale()) {
@@ -201,7 +217,12 @@ export default defineContentScript({
       const { raw: _instagramRaw, ...raw } = result.metadata;
       const response = await sendArchive({ type: "STORY_ARCHIVE", raw });
       if (!response.ok) {
-        return { ok: false, code: response.code, error: response.error };
+        return {
+          ok: false,
+          code: response.code,
+          retryAfterSeconds: response.retryAfterSeconds,
+          error: response.error,
+        };
       }
       return { ok: true, metadata: result.metadata };
     }
@@ -435,6 +456,10 @@ export default defineContentScript({
     });
     ctx.addEventListener(window, "blur", () => {
       if (activeHoveredElement) scheduleHideHover();
+    });
+
+    ctx.addEventListener(document, "visibilitychange", () => {
+      store.setPageVisible(document.visibilityState === "visible");
     });
 
     const unwatch = authStatusStorage.watch((nextStatus) => {

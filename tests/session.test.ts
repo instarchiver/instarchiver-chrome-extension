@@ -510,4 +510,39 @@ describe("createSessionManager", () => {
     expect((init as RequestInit).method).toBe("POST");
     expect((init as RequestInit).body).toBe(JSON.stringify({ raw: story }));
   });
+
+  it("deduplicates concurrent archiveStory calls when one pk includes a userId suffix", async () => {
+    let resolveFetch!: (res: Response) => void;
+    let markStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const fetchFn = vi.fn(() => {
+      markStarted();
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const { manager } = setup({
+      initialSession: { tokens: { access: "a1", refresh: "r1" }, user: SAMPLE_USER },
+      fetchFn,
+    });
+
+    const p1 = manager.archiveStory({
+      pk: "4042413367862440740_999",
+      productType: "story",
+      mediaType: "image",
+    });
+    const p2 = manager.archiveStory({
+      pk: "4042413367862440740",
+      productType: "story",
+      mediaType: "image",
+    });
+    await fetchStarted;
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    resolveFetch(jsonResponse({ id: 4, status: "pending" }, 202));
+    await expect(Promise.all([p1, p2])).resolves.toEqual([{ ok: true }, { ok: true }]);
+  });
 });

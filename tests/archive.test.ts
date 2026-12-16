@@ -11,6 +11,7 @@ import {
   IDLESS_STORY_AUTO_ARCHIVE_DELAY_MS,
   STORY_AUTO_ARCHIVE_DELAY_MS,
 } from "@/entrypoints/instagram-archive/store";
+import { normalizeAutoArchiveStories } from "@/lib/settings/auto-archive";
 
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -842,5 +843,111 @@ describe("createInstagramArchiveStore", () => {
     store.setCurrentUrl("https://www.instagram.com/stories/alice/15/");
     await vi.advanceTimersByTimeAsync(2_000);
     expect(inspectPostV2).toHaveBeenCalledTimes(12);
+  });
+
+  it("respects initialAutoArchiveStories and setAutoArchiveStories while preserving manual archiving and cooldowns", async () => {
+    vi.useFakeTimers();
+    const story1 = "https://www.instagram.com/stories/alice/101/";
+    const story2 = "https://www.instagram.com/stories/alice/102/";
+    const story3 = "https://www.instagram.com/stories/alice/103/";
+
+    const inspectPostV2 = vi
+      .fn()
+      // Manual archive on story1 while auto-archive is OFF
+      .mockResolvedValueOnce({ ok: true as const, metadata: makeStoryMetadata(story1, "101") })
+      // Auto-archive on story2 once toggled ON
+      .mockResolvedValueOnce({ ok: true as const, metadata: makeStoryMetadata(story2, "102") })
+      // 429 with Retry-After: 30s on story3
+      .mockResolvedValueOnce({
+        ok: false as const,
+        code: "RATE_LIMITED" as const,
+        retryAfterSeconds: 30,
+        error: "Rate limited",
+      })
+      // 5 consecutive errors to trigger autoArchivePaused
+      .mockResolvedValueOnce({ ok: false as const, error: "err 1" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 2" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 3" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 4" })
+      .mockResolvedValueOnce({ ok: false as const, error: "err 5" })
+      // Auto-archive after cycling OFF -> ON clears pause
+      .mockResolvedValueOnce({
+        ok: true as const,
+        metadata: makeStoryMetadata("https://www.instagram.com/stories/alice/110/", "110"),
+      });
+
+    const store = createInstagramArchiveStore({
+      inspectPostV2,
+      archiveProfile: vi.fn(),
+      initialAutoArchiveStories: false,
+    });
+
+    store.syncAuthStatus({ authenticated: true, userId: 7 });
+    store.setCurrentUrl(story1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).not.toHaveBeenCalled();
+
+    // Manual archive works even while auto-archive is disabled.
+    await store.inspectUrlV2(story1);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().v2State.status).toBe("success");
+
+    // Enabling auto-archive does not duplicate story1, and disabling cancels pending timer on story2.
+    store.setAutoArchiveStories(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+
+    store.setCurrentUrl(story2);
+    await vi.advanceTimersByTimeAsync(100);
+    store.setAutoArchiveStories(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(1);
+
+    // Re-enabling schedules auto-archive for the currently viewed story2.
+    store.setAutoArchiveStories(true);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(2);
+    expect(inspectPostV2).toHaveBeenLastCalledWith(story2, expect.any(Object));
+
+    // Cycling OFF -> ON still respects active Retry-After cooldown.
+    store.setCurrentUrl(story3);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(3);
+
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/104/");
+    store.setAutoArchiveStories(false);
+    store.setAutoArchiveStories(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(3);
+
+    // Wait out Retry-After, then trigger 5 consecutive failures so autoArchivePaused=true.
+    await vi.advanceTimersByTimeAsync(20_000);
+    for (let i = 105; i <= 109; i += 1) {
+      store.setCurrentUrl(`https://www.instagram.com/stories/alice/${i}/`);
+      await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    }
+    expect(inspectPostV2).toHaveBeenCalledTimes(8);
+
+    // Cycling OFF -> ON clears autoArchivePaused and resumes auto-archiving.
+    store.setCurrentUrl("https://www.instagram.com/stories/alice/110/");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(inspectPostV2).toHaveBeenCalledTimes(8);
+
+    store.setAutoArchiveStories(false);
+    store.setAutoArchiveStories(true);
+    await vi.advanceTimersByTimeAsync(STORY_AUTO_ARCHIVE_DELAY_MS);
+    expect(inspectPostV2).toHaveBeenCalledTimes(9);
+    store.dispose();
+  });
+});
+
+describe("normalizeAutoArchiveStories", () => {
+  it("keeps boolean values and falls back to true for missing or invalid values", () => {
+    expect(normalizeAutoArchiveStories(true)).toBe(true);
+    expect(normalizeAutoArchiveStories(false)).toBe(false);
+    expect(normalizeAutoArchiveStories("false")).toBe(true);
+    expect(normalizeAutoArchiveStories(0)).toBe(true);
+    expect(normalizeAutoArchiveStories(null)).toBe(true);
+    expect(normalizeAutoArchiveStories(undefined)).toBe(true);
   });
 });

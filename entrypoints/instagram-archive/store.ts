@@ -57,6 +57,7 @@ export function createInstagramArchiveStore({
   archiveProfile,
   onVisibilityChange,
   initialPageVisible = true,
+  initialAutoArchiveStories = true,
 }: {
   inspectPostV2: (
     canonicalUrl: string,
@@ -68,6 +69,7 @@ export function createInstagramArchiveStore({
   ) => Promise<ProfileArchiveResult>;
   onVisibilityChange?: () => void;
   initialPageVisible?: boolean;
+  initialAutoArchiveStories?: boolean;
 }) {
   let currentUrl: string | null = null;
   let hoverTarget: HoverPostTarget | null = null;
@@ -75,6 +77,7 @@ export function createInstagramArchiveStore({
   let activeUserId: number | null = null;
   let authGeneration = 0;
   let pageVisible = initialPageVisible;
+  let autoArchiveStoriesEnabled = initialAutoArchiveStories;
   let isDisposed = false;
   let v2ByUrl: Record<string, UrlV2State> = {};
   const inFlightV2Urls = new Map<string, number>();
@@ -176,7 +179,9 @@ export function createInstagramArchiveStore({
 
   function scheduleStoryAutoArchive() {
     cancelStoryAutoTimer();
-    if (isDisposed || !isAuthenticated || !pageVisible || !currentUrl) return;
+    if (isDisposed || !autoArchiveStoriesEnabled || !isAuthenticated || !pageVisible || !currentUrl) {
+      return;
+    }
     if (autoArchivePaused || Date.now() < autoArchivePausedUntil) return;
 
     const story = parseInstagramStoryUrl(currentUrl);
@@ -194,6 +199,7 @@ export function createInstagramArchiveStore({
       storyAutoTimer = null;
       if (
         isDisposed ||
+        !autoArchiveStoriesEnabled ||
         !isAuthenticated ||
         !pageVisible ||
         authGeneration !== targetGen ||
@@ -209,6 +215,20 @@ export function createInstagramArchiveStore({
       autoAttemptedStoryUrls.add(targetUrl);
       void runInspectUrlV2(targetUrl, true);
     }, delayMs);
+  }
+
+  function setAutoArchiveStories(enabled: boolean) {
+    if (isDisposed || autoArchiveStoriesEnabled === enabled) return;
+    autoArchiveStoriesEnabled = enabled;
+    if (!enabled) {
+      cancelStoryAutoTimer();
+      return;
+    }
+    if (isAuthenticated && sessionExpiredNotice === null) {
+      autoArchivePaused = false;
+      consecutiveAutoFailures = 0;
+    }
+    scheduleStoryAutoArchive();
   }
 
   function setPageVisible(visible: boolean) {
@@ -512,6 +532,7 @@ export function createInstagramArchiveStore({
     getSnapshot,
     setCurrentUrl,
     setPageVisible,
+    setAutoArchiveStories,
     setHoverTarget,
     syncAuthStatus,
     clearV2Error,

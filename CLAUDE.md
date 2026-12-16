@@ -43,7 +43,7 @@ Three runtime contexts talk through `browser.runtime.sendMessage`. The backgroun
 
 Login handshake: the popup sends `AUTH_START_LOGIN`. The background stores a `PendingAuth` (random state, tab id, timestamp) in `session:` storage and opens the site's `/extensions/chrome/auth` page. The site `postMessage`s the tokens. `entrypoints/extension-auth.content.ts` forwards them as `AUTH_CALLBACK`, and the background checks them with `validateAuthCallback` (`lib/auth/handshake.ts`): same tab, top frame, exact origin and path, matching state, 10 minute TTL. The content script then posts an ACK back to the page.
 
-Storage (`lib/auth/storage.ts`): `local:auth.session` holds the tokens and user and should only be read by the background. `local:auth.status` holds `{authenticated, userId}`, a token-free mirror that content scripts and the popup watch. `session:auth.pending` holds the in-progress handshake.
+Storage (`lib/auth/storage.ts`, `lib/settings/storage.ts`): `local:auth.session` holds the tokens and user and should only be read by the background. `local:auth.status` holds `{authenticated, userId}`, a token-free mirror that content scripts and the popup watch. `session:auth.pending` holds the in-progress handshake. `local:settings.autoArchiveStories` (boolean, default `true`) toggles automatic story archiving on story pages.
 
 `lib/api/client.ts` wraps fetch with a timeout, `credentials: "omit"` (so Django session cookies can't override the Bearer token), and refresh-on-401 with one retry. `user_inactive` and `user_not_found` count as terminal and log the user out.
 
@@ -61,7 +61,7 @@ On a profile root page (`/{username}/`, matched by `extractInstagramProfileUsern
 
 ### Popup
 
-`entrypoints/popup/` shows sign-in and sign-out. `use-auth.ts` watches `authSessionStorage` and sends the `AUTH_*` messages.
+`entrypoints/popup/` shows sign-in, sign-out, and the Auto-archive stories toggle when signed in. `use-auth.ts` watches `authSessionStorage` and sends the `AUTH_*` messages.
 
 ## Conventions
 

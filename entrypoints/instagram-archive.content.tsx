@@ -29,6 +29,8 @@ import type {
   PostArchiveMessage,
   StoryArchiveMessage,
 } from "@/lib/posts/types";
+import { normalizeAutoArchiveStories } from "@/lib/settings/auto-archive";
+import { autoArchiveStoriesStorage } from "@/lib/settings/storage";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
 import { applyPostBadge, clearPostBadges } from "./instagram-archive/post-badges";
 import {
@@ -106,6 +108,7 @@ export default defineContentScript({
         void reconcileUi();
       },
       initialPageVisible: document.visibilityState === "visible",
+      initialAutoArchiveStories: false,
     });
     store.setCurrentUrl(currentPostUrl);
     store.setProfileUsername(currentProfileUsername);
@@ -462,6 +465,12 @@ export default defineContentScript({
       store.setPageVisible(document.visibilityState === "visible");
     });
 
+    let autoArchiveSettingHydrated = false;
+    const unwatchAutoArchive = autoArchiveStoriesStorage.watch((nextEnabled) => {
+      autoArchiveSettingHydrated = true;
+      store.setAutoArchiveStories(normalizeAutoArchiveStories(nextEnabled));
+    });
+
     const unwatch = authStatusStorage.watch((nextStatus) => {
       const resolved = nextStatus ?? { authenticated: false, userId: null };
       const changed =
@@ -478,6 +487,7 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       unwatch();
+      unwatchAutoArchive();
       cancelHideTimer();
       if (positionRafId !== null) {
         cancelAnimationFrame(positionRafId);
@@ -493,7 +503,11 @@ export default defineContentScript({
       isMounted = false;
     });
 
-    authStatus = await authStatusStorage.getValue();
+    const [storedAuthStatus, storedAutoArchive] = await Promise.all([
+      authStatusStorage.getValue(),
+      autoArchiveStoriesStorage.getValue().catch(() => true),
+    ]);
+    authStatus = storedAuthStatus;
     if (!authStatus.authenticated && !ctx.isInvalid) {
       try {
         const synced = (await browser.runtime.sendMessage({
@@ -507,6 +521,9 @@ export default defineContentScript({
       }
     }
     if (ctx.isInvalid) return;
+    if (!autoArchiveSettingHydrated) {
+      store.setAutoArchiveStories(normalizeAutoArchiveStories(storedAutoArchive));
+    }
     store.syncAuthStatus(authStatus);
     await reconcileUi();
   },

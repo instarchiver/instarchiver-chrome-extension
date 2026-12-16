@@ -376,27 +376,8 @@ describe("createSessionManager", () => {
     expect(keepAlive).toHaveBeenCalledTimes(2);
     expect(fetchFn).toHaveBeenCalledTimes(1);
 
-    resolveFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 201));
-    await expect(Promise.all([p1, p2])).resolves.toEqual([
-      {
-        ok: true,
-        created: true,
-        post: {
-          id: "123456",
-          username: "alice",
-          postUrl: "https://instarchiver.net/posts/123456",
-        },
-      },
-      {
-        ok: true,
-        created: true,
-        post: {
-          id: "123456",
-          username: "alice",
-          postUrl: "https://instarchiver.net/posts/123456",
-        },
-      },
-    ]);
+    resolveFetch(jsonResponse({ id: 42, status: "pending" }, 202));
+    await expect(Promise.all([p1, p2])).resolves.toEqual([{ ok: true }, { ok: true }]);
 
     // Interval should be cleared once all requests settle.
     await vi.advanceTimersByTimeAsync(3_000);
@@ -500,10 +481,68 @@ describe("createSessionManager", () => {
       })
     );
 
-    resolveUrlFetch(jsonResponse({ id: "123456", user: { username: "alice" } }, 200));
-    resolveRawFetch(jsonResponse({ id: "4035036114023448895", user: { username: "alice" } }, 201));
+    resolveUrlFetch(jsonResponse({ id: 1, status: "pending" }, 202));
+    resolveRawFetch(jsonResponse({ id: 2, status: "pending" }, 202));
 
-    await expect(urlPromise).resolves.toMatchObject({ ok: true, created: false });
-    await expect(rawPromise).resolves.toMatchObject({ ok: true, created: true });
+    await expect(urlPromise).resolves.toEqual({ ok: true });
+    await expect(rawPromise).resolves.toEqual({ ok: true });
+  });
+
+  it("posts story payloads to /instagram/stories/ and rejects non-object payloads", async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse({ id: 3, status: "pending" }, 202)
+    ) as unknown as typeof fetch;
+    const { manager } = setup({
+      initialSession: { tokens: { access: "a1", refresh: "r1" }, user: SAMPLE_USER },
+      fetchFn,
+    });
+
+    await expect(manager.archiveStory("bad")).resolves.toEqual({
+      ok: false,
+      error: "Invalid raw story payload.",
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const story = { pk: "4042413367862440740", productType: "story", mediaType: "image" };
+    await expect(manager.archiveStory(story)).resolves.toEqual({ ok: true });
+    const [url, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(String(url)).toBe("https://api.instarchiver.net/instagram/stories/");
+    expect((init as RequestInit).method).toBe("POST");
+    expect((init as RequestInit).body).toBe(JSON.stringify({ raw: story }));
+  });
+
+  it("deduplicates concurrent archiveStory calls when one pk includes a userId suffix", async () => {
+    let resolveFetch!: (res: Response) => void;
+    let markStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const fetchFn = vi.fn(() => {
+      markStarted();
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const { manager } = setup({
+      initialSession: { tokens: { access: "a1", refresh: "r1" }, user: SAMPLE_USER },
+      fetchFn,
+    });
+
+    const p1 = manager.archiveStory({
+      pk: "4042413367862440740_999",
+      productType: "story",
+      mediaType: "image",
+    });
+    const p2 = manager.archiveStory({
+      pk: "4042413367862440740",
+      productType: "story",
+      mediaType: "image",
+    });
+    await fetchStarted;
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    resolveFetch(jsonResponse({ id: 4, status: "pending" }, 202));
+    await expect(Promise.all([p1, p2])).resolves.toEqual([{ ok: true }, { ok: true }]);
   });
 });

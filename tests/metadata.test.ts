@@ -3,10 +3,10 @@ import {
   detectIgAppId,
   extractMediaFromScriptJson,
   extractScriptsFromHtml,
+  extractStoryReelsFromScriptJson,
   fetchInstagramPostMetadata,
+  fetchInstagramStoryMetadata,
   getCookieValue,
-  logInstagramMetadataFailure,
-  logInstagramPostMetadata,
   parseInstagramJson,
 } from "@/lib/instagram/metadata";
 import { extractInstagramShortcode, shortcodeToMediaId } from "@/lib/instagram/url";
@@ -382,64 +382,434 @@ describe("fetchInstagramPostMetadata", () => {
   });
 });
 
-describe("console metadata logging", () => {
-  it("logs detailed post metadata without leaking sensitive cookie strings", async () => {
-    const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const groupEndSpy = vi.spyOn(console, "groupEnd").mockImplementation(() => {});
+describe("fetchInstagramStoryMetadata", () => {
+  const storyUrl = "https://www.instagram.com/stories/alice/3512345678901234567/?r=1";
 
-    const secretCookie = "sessionid=DO_NOT_LOG_SESSION; csrftoken=DO_NOT_LOG_CSRF";
+  it("fetches the story by media id from the URL", async () => {
     const fetchFn = vi.fn(async () =>
       makeResponse(
         JSON.stringify({
-          items: [
-            {
-              id: "123_1",
-              pk: "123",
-              code: "Df4Cd5oH9Gv",
-              media_type: 1,
-              user: { pk: "1", username: "private.user", is_private: true },
-              image_versions2: {
-                candidates: [{ url: "https://cdn.example.com/img.jpg", width: 1080, height: 1080 }],
-              },
-            },
-          ],
+          items: [{ pk: "3512345678901234567", user: { pk: "9", username: "alice" } }],
         })
       )
     ) as unknown as typeof fetch;
 
-    const result = await fetchInstagramPostMetadata("https://www.instagram.com/p/Df4Cd5oH9Gv/", {
-      fetchFn,
-      cookie: secretCookie,
-    });
-    expect(result.ok).toBe(true);
-    if (!result.ok) throw new Error("expected success");
+    const result = await fetchInstagramStoryMetadata(storyUrl, { fetchFn });
 
-    logInstagramPostMetadata(result.metadata);
-    expect(groupSpy).toHaveBeenCalledWith(
-      "[Instarchiver v2] Post Metadata - @private.user (Df4Cd5oH9Gv)"
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://www.instagram.com/api/v1/media/3512345678901234567/info/",
+      expect.objectContaining({ credentials: "include" })
     );
-    expect(logSpy).toHaveBeenCalledTimes(4);
-    expect(groupEndSpy).toHaveBeenCalledTimes(1);
-
-    const serializedLogs = JSON.stringify(logSpy.mock.calls);
-    expect(serializedLogs).not.toContain("DO_NOT_LOG_SESSION");
-    expect(serializedLogs).not.toContain("DO_NOT_LOG_CSRF");
-
-    logInstagramMetadataFailure("https://www.instagram.com/p/BAD/", "Failed", [
-      { strategy: "api_v1_media_info", status: 403, reason: "HTTP 403" },
-    ]);
-    expect(warnSpy).toHaveBeenCalledWith("Error:", "Failed");
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.url).toBe("https://www.instagram.com/stories/alice/3512345678901234567/");
+    expect(result.metadata.owner?.username).toBe("alice");
   });
 
-  it("falls back pk to shortcodeToMediaId when pk and id are missing and logs archive results", async () => {
-    const groupSpy = vi.spyOn(console, "group").mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const groupEndSpy = vi.spyOn(console, "groupEnd").mockImplementation(() => {});
+  it("reports the failed attempt on HTTP errors", async () => {
+    const fetchFn = vi.fn(async () => makeResponse("", { status: 404 })) as unknown as typeof fetch;
+    const result = await fetchInstagramStoryMetadata(storyUrl, { fetchFn });
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.attempts).toEqual([{ strategy: "api_v1_media_info", reason: "HTTP 404" }]);
+  });
 
-    const { normalizeInstagramMediaItem, logInstagramArchiveV2Result } = await import(
+  it("picks the story matching the on-screen media when the URL has no id", async () => {
+    const story = (pk: string, file: string) => ({
+      pk,
+      user: { pk: "9", username: "alice" },
+      image_versions2: {
+        candidates: [{ url: `https://cdn.example.com/v/t51/${file}?stp=dst-jpg_e35`, width: 1080, height: 1920 }],
+      },
+    });
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({ reels: { "9": { items: [story("111", "a_n.jpg"), story("222", "b_n.jpg")] } } })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      ["https://scontent.cdninstagram.com/v/t51/b_n.jpg?stp=dst-jpg_s640x640"]
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("222");
+    expect(result.metadata.source).toBe("api_v1_reels_media");
+    expect(result.metadata.url).toBe("https://www.instagram.com/stories/alice/222/");
+  });
+
+  it("strips userId suffix from pk in resolved story metadata.url", async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels: {
+              "9": {
+                items: [
+                  {
+                    pk: "3512345678901234567_999",
+                    user: { pk: "9", username: "alice" },
+                    image_versions2: {
+                      candidates: [
+                        { url: "https://cdn.example.com/v/t51/suffixed_n.jpg", width: 1080, height: 1920 },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      ["https://cdn.example.com/v/t51/suffixed_n.jpg"]
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.url).toBe(
+      "https://www.instagram.com/stories/alice/3512345678901234567/"
+    );
+  });
+
+  it("propagates Instagram HTTP 429 as RATE_LIMITED with optional Retry-After", async () => {
+    const withRetryAfter = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429, headers: { "Retry-After": "45" } })
+    ) as unknown as typeof fetch;
+
+    const r1 = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/111/",
+      { fetchFn: withRetryAfter }
+    );
+    expect(r1.ok).toBe(false);
+    if (r1.ok) throw new Error("expected failure");
+    expect(r1.code).toBe("RATE_LIMITED");
+    expect(r1.retryAfterSeconds).toBe(45);
+
+    const withoutRetryAfter = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429 })
+    ) as unknown as typeof fetch;
+
+    const r2 = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/111/",
+      { fetchFn: withoutRetryAfter }
+    );
+    expect(r2.ok).toBe(false);
+    if (r2.ok) throw new Error("expected failure");
+    expect(r2.code).toBe("RATE_LIMITED");
+    expect(r2.retryAfterSeconds).toBeUndefined();
+  });
+
+  it("archives a single-item id-less story even when screen hints are empty and enriches owner and productType", async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels_media: [
+              { id: "9", user: { pk: "9", username: "alice", is_private: false }, items: [] },
+              {
+                id: "highlight:123",
+                reel_type: "highlight_reel",
+                user: { pk: "9", username: "alice" },
+                items: [
+                  {
+                    pk: "999",
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [{ url: "https://cdn.example.com/highlight.jpg", width: 1080, height: 1920 }],
+                    },
+                  },
+                ],
+              },
+              {
+                id: "9",
+                user: { pk: "9", username: "alice", is_private: false },
+                items: [
+                  {
+                    pk: "444",
+                    media_type: 2,
+                    image_versions2: {
+                      candidates: [{ url: "https://cdn.example.com/thumb444.jpg", width: 1080, height: 1920 }],
+                    },
+                    video_versions: [
+                      { url: "https://cdn.example.com/video444.mp4", width: 1080, height: 1920, type: 101 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { mediaUrls: [], takenAtTimestamps: [] }
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("444");
+    expect(result.metadata.productType).toBe("story");
+    expect(result.metadata.owner?.username).toBe("alice");
+    expect(result.metadata.owner?.isPrivate).toBe(false);
+    expect(result.metadata.media[0].videoUrl).toBe("https://cdn.example.com/video444.mp4");
+  });
+
+  it("matches multi-story reels by filename stem and exact taken_at timestamp", async () => {
+    const ts1 = 1_713_348_930;
+    const ts2 = 1_713_348_931;
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels: {
+              "9": {
+                user: { pk: "9", username: "alice" },
+                items: [
+                  {
+                    pk: "101",
+                    taken_at: ts1,
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [
+                        {
+                          url: "https://cdn.example.com/v/t51/123456789012345_n.jpg",
+                          width: 1080,
+                          height: 1920,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    pk: "102",
+                    taken_at_timestamp: ts2,
+                    media_type: 2,
+                    image_versions2: {
+                      candidates: [
+                        {
+                          url: "https://cdn.example.com/v/t51/999999999999999_n.jpg",
+                          width: 1080,
+                          height: 1920,
+                        },
+                      ],
+                    },
+                    video_versions: [
+                      { url: "https://cdn.example.com/video102.mp4", width: 1080, height: 1920, type: 101 },
+                    ],
+                  },
+                ],
+              },
+            },
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // Match story 101 by .webp cover stem against .jpg candidate
+    const stemMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { mediaUrls: ["https://scontent.cdninstagram.com/v/t51/123456789012345_n.webp?stp=c0,0"] }
+    );
+    if (!stemMatch.ok) throw new Error("expected stem match");
+    expect(stemMatch.metadata.pk).toBe("101");
+
+    // Match story 101 even when batch-uploaded 1s apart from story 102
+    const timeMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { takenAtTimestamps: [ts1] }
+    );
+    if (!timeMatch.ok) throw new Error("expected timestamp match");
+    expect(timeMatch.metadata.pk).toBe("101");
+
+    const secondTimeMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { takenAtTimestamps: [ts2] }
+    );
+    if (!secondTimeMatch.ok) throw new Error("expected second timestamp match");
+    expect(secondTimeMatch.metadata.pk).toBe("102");
+  });
+
+  it("upgrades incomplete video items via media info and falls back to document_script_json or html_ssr_json", async () => {
+    const activeTakenAt = 1_733_700_000;
+    const doc = {
+      querySelectorAll: () =>
+        [
+          {
+            textContent: JSON.stringify({
+              xdt_api__v1__feed__reels_media: {
+                reels_media: [
+                  {
+                    id: "9",
+                    user: { pk: "9", username: "alice" },
+                    items: [
+                      {
+                        pk: "555",
+                        taken_at: activeTakenAt,
+                        media_type: 2,
+                        image_versions2: {
+                          candidates: [{ url: "https://cdn.example.com/thumb555.jpg", width: 1080, height: 1920 }],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          },
+        ] as unknown as NodeListOf<Element>,
+    };
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/")) {
+        return makeResponse("error", { status: 500 });
+      }
+      if (url.includes("/api/v1/media/555/info/")) {
+        return makeResponse(
+          JSON.stringify({
+            items: [
+              {
+                pk: "555",
+                taken_at: activeTakenAt,
+                media_type: 2,
+                image_versions2: {
+                  candidates: [{ url: "https://cdn.example.com/thumb555.jpg", width: 1080, height: 1920 }],
+                },
+                video_versions: [
+                  { url: "https://cdn.example.com/video555.mp4", width: 1080, height: 1920, type: 101 },
+                ],
+              },
+            ],
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    expect(
+      extractStoryReelsFromScriptJson(JSON.parse(doc.querySelectorAll()[0].textContent), "alice")
+    ).toHaveLength(1);
+
+    // Rejects stale single item in document_script_json when hints are empty.
+    const emptyHintsResult = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn, doc },
+      { mediaUrls: [], takenAtTimestamps: [] }
+    );
+    expect(emptyHintsResult.ok).toBe(false);
+
+    // Succeeds and upgrades incomplete video when timestamp hint matches.
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn, doc },
+      { takenAtTimestamps: [activeTakenAt] }
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("555");
+    expect(result.metadata.productType).toBe("story");
+    expect(result.metadata.owner?.username).toBe("alice");
+    expect(result.metadata.media[0].videoUrl).toBe("https://cdn.example.com/video555.mp4");
+  });
+
+  it("falls back to html_ssr_json on 500, and skips SSR fetch while preserving 429 Retry-After", async () => {
+    const ssrHtml = `
+      <html><body>
+        <script type="application/json">${JSON.stringify({
+          xdt_api__v1__feed__reels_media: {
+            reels_media: [
+              {
+                id: "77",
+                user: { pk: "77", username: "ruangsuaravokal" },
+                items: [
+                  {
+                    id: "SW5zdGFncmFtTWVkaWE6MQ==",
+                    code: "Df4Cd5oH9Gv",
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [
+                        { url: "https://cdn.example.com/ssr_story.jpg", width: 1080, height: 1920 },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        })}</script>
+      </body></html>
+    `;
+
+    const fetch500 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/")) {
+        return makeResponse("error", { status: 500 });
+      }
+      if (url === "https://www.instagram.com/stories/ruangsuaravokal/") {
+        return makeResponse(ssrHtml, { status: 200 });
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const ssrResult = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/ruangsuaravokal/",
+      { fetchFn: fetch500 }
+    );
+    if (!ssrResult.ok) throw new Error("expected success");
+    expect(ssrResult.metadata.source).toBe("html_ssr_json");
+    expect(ssrResult.metadata.pk).toBe("4032984317144584623");
+    expect(ssrResult.metadata.owner?.username).toBe("ruangsuaravokal");
+
+    const fetch429 = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429, headers: { "Retry-After": "45" } })
+    ) as unknown as typeof fetch;
+
+    const rateLimited = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/ruangsuaravokal/",
+      { fetchFn: fetch429 }
+    );
+    expect(rateLimited.ok).toBe(false);
+    if (rateLimited.ok) throw new Error("expected failure");
+    expect(rateLimited.code).toBe("RATE_LIMITED");
+    expect(rateLimited.retryAfterSeconds).toBe(45);
+    expect(fetch429).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("normalizeInstagramMediaItem pk fallback", () => {
+  it("falls back pk to shortcodeToMediaId when pk and id are missing", async () => {
+    const { normalizeInstagramMediaItem } = await import(
       "@/lib/instagram/metadata"
     );
 
@@ -455,26 +825,5 @@ describe("console metadata logging", () => {
       { url: "https://www.instagram.com/p/Df_U_eYPYE_/", source: "html_ssr_json" }
     );
     expect(metadata.pk).toBe("4035036114023448895");
-
-    logInstagramArchiveV2Result("https://www.instagram.com/p/Df_U_eYPYE_/", {
-      ok: true,
-      created: true,
-      post: {
-        id: "4035036114023448895",
-        username: "kten001",
-        postUrl: "http://localhost:3000/posts/4035036114023448895",
-      },
-    });
-    expect(groupSpy).toHaveBeenCalledWith(
-      "[Instarchiver v2] Archive response - https://www.instagram.com/p/Df_U_eYPYE_/"
-    );
-    expect(logSpy).toHaveBeenCalledWith("Created:", true);
-    expect(groupEndSpy).toHaveBeenCalledTimes(1);
-
-    logInstagramArchiveV2Result("https://www.instagram.com/p/BAD/", undefined);
-    expect(warnSpy).toHaveBeenCalledWith(
-      "Response:",
-      "No response from background service"
-    );
   });
 });

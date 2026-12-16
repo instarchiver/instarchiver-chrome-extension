@@ -36,6 +36,14 @@
   }
 }
 
+/* Gradient border like Instagram's story ring; unlayered so it overrides bg-accent and border. */
+.story-ring {
+  border: 2px solid transparent;
+  background:
+    linear-gradient(var(--accent), var(--accent)) padding-box,
+    linear-gradient(45deg, #feda75, #fa7e1e, #d62976, #962fbf, #4f5bd5) border-box;
+}
+
 @theme {
   --spacing: 4px;
   --text-xs: 12px;

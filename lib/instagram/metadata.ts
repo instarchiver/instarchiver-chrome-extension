@@ -1,13 +1,14 @@
-import type { ArchivePostResponse } from "../posts/types";
 import {
   ALLOWED_INSTAGRAM_ORIGINS,
   extractInstagramShortcode,
   normalizeInstagramPostUrl,
+  parseInstagramStoryUrl,
   shortcodeToMediaId,
 } from "./url";
 
 export type InstagramMetadataSource =
   | "api_v1_media_info"
+  | "api_v1_reels_media"
   | "web_a1_json"
   | "document_script_json"
   | "html_ssr_json";
@@ -115,9 +116,20 @@ export interface MetadataAttempt {
   reason: string;
 }
 
+export interface VisibleStoryHints {
+  mediaUrls?: string[];
+  takenAtTimestamps?: number[];
+}
+
 export type InstagramMetadataFetchResult =
   | { ok: true; metadata: InstagramPostMetadata }
-  | { ok: false; error: string; attempts: MetadataAttempt[] };
+  | {
+      ok: false;
+      code?: "RATE_LIMITED";
+      retryAfterSeconds?: number;
+      error: string;
+      attempts: MetadataAttempt[];
+    };
 
 export interface FetchMetadataDeps {
   fetchFn?: typeof fetch;
@@ -972,64 +984,648 @@ export async function fetchInstagramPostMetadata(
   };
 }
 
-export function logInstagramPostMetadata(metadata: InstagramPostMetadata): void {
-  const authorLabel = metadata.owner?.username ? `@${metadata.owner.username}` : "unknown";
-  const itemLabel = metadata.shortcode ?? metadata.id ?? metadata.url;
-
-  console.group(`[Instarchiver v2] Post Metadata - ${authorLabel} (${itemLabel})`);
-  console.log("Summary:", {
-    url: metadata.url,
-    id: metadata.id,
-    pk: metadata.pk,
-    shortcode: metadata.shortcode,
-    mediaType: metadata.mediaType,
-    productType: metadata.productType,
-    isPrivateAccount: metadata.isPrivateAccount,
-    takenAt: metadata.takenAt,
-    takenAtIso: metadata.takenAtIso,
-    owner: metadata.owner,
-    coauthors: metadata.coauthors,
-    caption: metadata.caption,
-    accessibilityCaption: metadata.accessibilityCaption,
-    metrics: metadata.metrics,
-    dimensions: metadata.dimensions,
-    location: metadata.location,
-    music: metadata.music,
-    taggedUsers: metadata.taggedUsers,
-    mediaCount: metadata.media.length,
-    source: metadata.source,
-    fetchedAt: metadata.fetchedAt,
-  });
-  console.log("Media items:", metadata.media);
-  console.log("Full metadata:", metadata);
-  console.log("Raw Instagram payload:", metadata.raw);
-  console.groupEnd();
+function mediaFileName(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.pathname.split("/").pop() || null;
+  } catch {
+    return null;
+  }
 }
 
-export function logInstagramMetadataFailure(
-  url: string,
-  error: string,
-  attempts: MetadataAttempt[]
-): void {
-  console.group(`[Instarchiver v2] Failed to fetch metadata - ${url}`);
-  console.warn("Error:", error);
-  console.log("Strategy attempts:", attempts);
-  console.groupEnd();
+const MIN_STORY_STEM_LENGTH = 12;
+const STORY_TIME_TOLERANCE_SEC = 2;
+const STALE_SINGLE_STORY_DIFF_SEC = 60;
+
+function mediaFileStem(url: string): string | null {
+  const fileName = mediaFileName(url);
+  if (!fileName) return null;
+  const stem = fileName.replace(/\.[A-Za-z0-9]{2,5}$/, "");
+  return stem.length >= MIN_STORY_STEM_LENGTH ? stem : null;
 }
 
-export function logInstagramArchiveV2Result(
-  url: string,
-  response: ArchivePostResponse | undefined
-): void {
-  if (response?.ok) {
-    console.group(`[Instarchiver v2] Archive response - ${url}`);
-    console.log("Created:", response.created);
-    console.log("Post:", response.post);
-    console.groupEnd();
-    return;
+function extractNumericMediaId(value: string | null): string | null {
+  if (!value) return null;
+  const match = /^(\d{1,25})(?:_\d{1,25})?$/.exec(value.trim());
+  return match ? match[1] : null;
+}
+
+function isHighlightReel(reel: JsonRecord): boolean {
+  const reelType = asString(reel.reel_type);
+  if (reelType?.toLowerCase() === "highlight_reel") return true;
+  const id = asString(reel.id);
+  return Boolean(id?.toLowerCase().startsWith("highlight:"));
+}
+
+function getReelOwner(reel: JsonRecord): JsonRecord | null {
+  return isRecord(reel.user) ? reel.user : isRecord(reel.owner) ? reel.owner : null;
+}
+
+function reelMatchesUsername(
+  reel: JsonRecord,
+  username: string,
+  allowMissingOwner: boolean
+): boolean {
+  if (isHighlightReel(reel)) return false;
+  const owner = getReelOwner(reel);
+  const ownerUsername = owner ? asString(owner.username) : null;
+  if (ownerUsername) {
+    return ownerUsername.toLowerCase() === username.toLowerCase();
+  }
+  return allowMissingOwner;
+}
+
+export interface ExtractedStoryReel {
+  user: JsonRecord | null;
+  items: JsonRecord[];
+}
+
+function toExtractedStoryReel(
+  reel: unknown,
+  username: string,
+  allowMissingOwner: boolean
+): ExtractedStoryReel | null {
+  if (!isRecord(reel) || !reelMatchesUsername(reel, username, allowMissingOwner)) {
+    return null;
+  }
+  const items = toRecordArray(reel.items).filter(
+    (item) => hasMediaSignals(item) || asString(item.pk) !== null || asString(item.id) !== null
+  );
+  if (items.length === 0) return null;
+  return { user: getReelOwner(reel), items };
+}
+
+function createReelCollector(username: string) {
+  const seenReels = new WeakSet<object>();
+  const results: ExtractedStoryReel[] = [];
+
+  function pushReel(candidate: unknown, allowMissingOwner: boolean) {
+    if (!isRecord(candidate) || seenReels.has(candidate)) return;
+    const extracted = toExtractedStoryReel(candidate, username, allowMissingOwner);
+    if (!extracted) return;
+    seenReels.add(candidate);
+    results.push(extracted);
   }
 
-  console.group(`[Instarchiver v2] Archive failed - ${url}`);
-  console.warn("Response:", response ?? "No response from background service");
-  console.groupEnd();
+  function collectFromReelsMediaField(value: unknown, allowMissingById?: string) {
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const allowMissing =
+          allowMissingById !== undefined &&
+          isRecord(entry) &&
+          asString(entry.id) === allowMissingById;
+        pushReel(entry, allowMissing);
+      }
+      return;
+    }
+    if (isRecord(value)) {
+      for (const [key, entry] of Object.entries(value)) {
+        const allowMissing =
+          allowMissingById !== undefined &&
+          (key === allowMissingById || (isRecord(entry) && asString(entry.id) === allowMissingById));
+        pushReel(entry, allowMissing);
+      }
+    }
+  }
+
+  function collectFromReelsMap(value: unknown, allowMissingByKey?: string) {
+    if (!isRecord(value)) return;
+    if (allowMissingByKey !== undefined && allowMissingByKey in value) {
+      pushReel(value[allowMissingByKey], true);
+    }
+    for (const entry of Object.values(value)) {
+      pushReel(entry, false);
+    }
+  }
+
+  function collectFromXdtFeed(node: JsonRecord, allowMissingById?: string) {
+    const xdtFeed = node.xdt_api__v1__feed__reels_media;
+    if (isRecord(xdtFeed)) {
+      collectFromReelsMediaField(xdtFeed.reels_media, allowMissingById);
+      collectFromReelsMap(xdtFeed.reels, allowMissingById);
+    }
+    const xdtConn = node.xdt_api__v1__feed__reels_media__connection;
+    if (isRecord(xdtConn)) {
+      for (const edge of toRecordArray(xdtConn.edges)) {
+        pushReel(edge.node, false);
+      }
+    }
+  }
+
+  return {
+    results,
+    collectFromReelsMediaField,
+    collectFromReelsMap,
+    collectFromXdtFeed,
+  };
+}
+
+function extractStoryReelsFromApiPayload(
+  payload: unknown,
+  username: string,
+  userId: string
+): ExtractedStoryReel[] {
+  if (!isRecord(payload)) return [];
+  const collector = createReelCollector(username);
+  collector.collectFromReelsMap(payload.reels, userId);
+  collector.collectFromReelsMediaField(payload.reels_media, userId);
+  collector.collectFromXdtFeed(payload, userId);
+  if (isRecord(payload.data)) {
+    collector.collectFromXdtFeed(payload.data, userId);
+    collector.collectFromReelsMediaField(payload.data.reels_media, userId);
+    collector.collectFromReelsMap(payload.data.reels, userId);
+  }
+  return collector.results;
+}
+
+export function extractStoryReelsFromScriptJson(
+  root: unknown,
+  username: string
+): ExtractedStoryReel[] {
+  const collector = createReelCollector(username);
+  const visited = new WeakSet<object>();
+  let visitedCount = 0;
+
+  function search(node: unknown, depth: number) {
+    if (depth > MAX_SEARCH_DEPTH || visitedCount >= MAX_VISITED_NODES) return;
+    if (typeof node !== "object" || node === null || visited.has(node)) return;
+    visited.add(node);
+    visitedCount += 1;
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        search(item, depth + 1);
+      }
+      return;
+    }
+
+    const record = node as JsonRecord;
+    collector.collectFromXdtFeed(record);
+    collector.collectFromReelsMediaField(record.reels_media);
+    collector.collectFromReelsMap(record.reels);
+
+    for (const value of Object.values(record)) {
+      search(value, depth + 1);
+    }
+  }
+
+  search(root, 0);
+  return collector.results;
+}
+
+function itemMediaUrls(candidate: JsonRecord): string[] {
+  return [
+    ...extractImageCandidates(candidate).map((c) => c.url),
+    ...extractVideoVersions(candidate).map((v) => v.url),
+  ];
+}
+
+function itemMatchesMediaUrls(candidate: JsonRecord, mediaUrls: string[]): boolean {
+  const wantedNames = new Set(
+    mediaUrls.map(mediaFileName).filter((v): v is string => v !== null)
+  );
+  const wantedStems = new Set(
+    mediaUrls.map(mediaFileStem).filter((v): v is string => v !== null)
+  );
+  return itemMediaUrls(candidate).some((url) => {
+    const name = mediaFileName(url);
+    const stem = mediaFileStem(url);
+    return (name !== null && wantedNames.has(name)) || (stem !== null && wantedStems.has(stem));
+  });
+}
+
+function narrowByTakenAt(candidates: JsonRecord[], timestamps: number[]): JsonRecord[] {
+  if (timestamps.length === 0) return candidates;
+  const tsSet = new Set(timestamps);
+  const exact = candidates.filter((candidate) => {
+    const takenAt = asNumber(candidate.taken_at) ?? asNumber(candidate.taken_at_timestamp);
+    return takenAt !== null && tsSet.has(takenAt);
+  });
+  if (exact.length > 0) return exact;
+
+  return candidates.filter((candidate) => {
+    const takenAt = asNumber(candidate.taken_at) ?? asNumber(candidate.taken_at_timestamp);
+    return (
+      takenAt !== null &&
+      timestamps.some((ts) => Math.abs(takenAt - ts) <= STORY_TIME_TOLERANCE_SEC)
+    );
+  });
+}
+
+function selectActiveStoryItem(
+  items: JsonRecord[],
+  hints: Required<VisibleStoryHints>,
+  opts: { strictSingleItem?: boolean } = {}
+): JsonRecord | null {
+  if (items.length === 0) return null;
+
+  if (items.length === 1) {
+    const single = items[0];
+    if (opts.strictSingleItem) {
+      if (hints.takenAtTimestamps.length > 0) {
+        const takenAt = asNumber(single.taken_at) ?? asNumber(single.taken_at_timestamp);
+        if (
+          takenAt !== null &&
+          hints.takenAtTimestamps.some((ts) => Math.abs(takenAt - ts) <= STALE_SINGLE_STORY_DIFF_SEC)
+        ) {
+          return single;
+        }
+        return null;
+      }
+      if (hints.mediaUrls.length > 0 && itemMatchesMediaUrls(single, hints.mediaUrls)) {
+        return single;
+      }
+      return null;
+    }
+    return single;
+  }
+
+  const wantedNames = new Set(
+    hints.mediaUrls.map(mediaFileName).filter((v): v is string => v !== null)
+  );
+  if (wantedNames.size > 0) {
+    const matches = items.filter((candidate) =>
+      itemMediaUrls(candidate).some((url) => {
+        const name = mediaFileName(url);
+        return name !== null && wantedNames.has(name);
+      })
+    );
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const narrowed = narrowByTakenAt(matches, hints.takenAtTimestamps);
+      if (narrowed.length === 1) return narrowed[0];
+    }
+  }
+
+  const wantedStems = new Set(
+    hints.mediaUrls.map(mediaFileStem).filter((v): v is string => v !== null)
+  );
+  if (wantedStems.size > 0) {
+    const matches = items.filter((candidate) =>
+      itemMediaUrls(candidate).some((url) => {
+        const stem = mediaFileStem(url);
+        return stem !== null && wantedStems.has(stem);
+      })
+    );
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const narrowed = narrowByTakenAt(matches, hints.takenAtTimestamps);
+      if (narrowed.length === 1) return narrowed[0];
+    }
+  }
+
+  if (hints.takenAtTimestamps.length > 0) {
+    const narrowed = narrowByTakenAt(items, hints.takenAtTimestamps);
+    if (narrowed.length === 1) return narrowed[0];
+  }
+
+  return null;
+}
+
+function enrichStoryItem(
+  item: JsonRecord,
+  reelUser: JsonRecord | null,
+  username: string
+): { enriched: JsonRecord; numericPk: string | null } {
+  const rawCode = asString(item.code) ?? asString(item.shortcode);
+  const decodeCode =
+    rawCode && rawCode.length >= EXTENDED_SHORTCODE_MIN_LEN
+      ? rawCode.slice(0, SHORTCODE_PREFIX_LEN)
+      : rawCode;
+  const numericPk =
+    extractNumericMediaId(asString(item.pk)) ??
+    extractNumericMediaId(asString(item.id)) ??
+    shortcodeToMediaId(decodeCode);
+
+  const mergedUser: JsonRecord = {};
+  for (const source of [
+    reelUser,
+    isRecord(item.owner) ? item.owner : null,
+    isRecord(item.user) ? item.user : null,
+  ]) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== null && value !== undefined && value !== "") {
+        mergedUser[key] = value;
+      }
+    }
+  }
+  if (!asString(mergedUser.username)) {
+    mergedUser.username = username;
+  }
+
+  const enriched: JsonRecord = {
+    ...item,
+    user: mergedUser,
+    product_type: asString(item.product_type) ?? "story",
+  };
+  if (numericPk && extractNumericMediaId(asString(item.pk)) === null) {
+    enriched.pk = numericPk;
+  }
+  return { enriched, numericPk };
+}
+
+function isUsableStoryMetadata(metadata: InstagramPostMetadata): boolean {
+  if (extractNumericMediaId(metadata.pk) === null) return false;
+  if (metadata.productType !== "story") return false;
+  if (!metadata.owner?.username) return false;
+  if (metadata.mediaType !== "image" && metadata.mediaType !== "video") return false;
+  if (metadata.media.length !== 1) return false;
+  const asset = metadata.media[0];
+  if (asset?.mediaType !== metadata.mediaType) return false;
+  if (metadata.mediaType === "image") return Boolean(asset.imageUrl);
+  return Boolean(asset.videoUrl);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findStoryReelsInJsonTexts(
+  texts: string[],
+  username: string,
+  usernameRe: RegExp
+): ExtractedStoryReel[] {
+  const reels: ExtractedStoryReel[] = [];
+  for (const text of texts) {
+    if (!usernameRe.test(text) || (!text.includes("reels_media") && !text.includes("reels"))) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(text);
+      reels.push(...extractStoryReelsFromScriptJson(parsed, username));
+    } catch {
+      // Ignore malformed script blocks and keep scanning.
+    }
+  }
+  return reels;
+}
+
+function parseRetryAfterSeconds(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+/**
+ * Fetches a story's metadata. With a media id in the URL it reads that media
+ * directly. Without one, it loads the user's active stories (falling back to
+ * embedded page/HTML JSON) and selects the single story or the one matching
+ * the visible media URLs and timestamps on screen.
+ */
+export async function fetchInstagramStoryMetadata(
+  rawUrl: string,
+  deps: FetchMetadataDeps = {},
+  visibleMedia: string[] | VisibleStoryHints = []
+): Promise<InstagramMetadataFetchResult> {
+  const story = parseInstagramStoryUrl(rawUrl);
+  if (!story) {
+    return { ok: false, error: "Invalid Instagram story URL.", attempts: [] };
+  }
+
+  const hints: Required<VisibleStoryHints> = Array.isArray(visibleMedia)
+    ? { mediaUrls: visibleMedia, takenAtTimestamps: [] }
+    : {
+        mediaUrls: visibleMedia.mediaUrls ?? [],
+        takenAtTimestamps: visibleMedia.takenAtTimestamps ?? [],
+      };
+
+  const fetchFn = deps.fetchFn ?? fetch;
+  const origin =
+    deps.origin && ALLOWED_INSTAGRAM_ORIGINS.has(deps.origin) ? deps.origin : DEFAULT_IG_ORIGIN;
+  const headers = buildInstagramHeaders(deps.cookie ?? "", deps.doc);
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const rateLimit: { hit: boolean; retryAfterSeconds?: number } = { hit: false };
+  const recordRateLimit = (res: Response) => {
+    if (res.status !== 429) return;
+    rateLimit.hit = true;
+    const retryAfter = parseRetryAfterSeconds(res.headers.get("retry-after"));
+    if (retryAfter !== undefined) {
+      rateLimit.retryAfterSeconds = retryAfter;
+    }
+  };
+  const rateLimitProps = () =>
+    rateLimit.hit
+      ? {
+          code: "RATE_LIMITED" as const,
+          ...(rateLimit.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: rateLimit.retryAfterSeconds }
+            : {}),
+        }
+      : {};
+
+  const getJson = async (path: string): Promise<unknown> => {
+    const res = await fetchFn(`${origin}${path}`, {
+      method: "GET",
+      credentials: "include",
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      recordRateLimit(res);
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return parseInstagramJson(await res.text());
+  };
+
+  if (story.mediaId) {
+    let reason = "Response contained no media item";
+    try {
+      const payload = await getJson(`/api/v1/media/${story.mediaId}/info/`);
+      const item = isRecord(payload) ? toRecordArray(payload.items)[0] : undefined;
+      if (item) {
+        const { enriched } = enrichStoryItem(item, null, story.username);
+        return {
+          ok: true,
+          metadata: normalizeInstagramMediaItem(enriched, {
+            url: story.url,
+            source: "api_v1_media_info",
+          }),
+        };
+      }
+    } catch (error) {
+      reason = error instanceof Error ? error.message : "Request failed";
+    }
+    return {
+      ok: false,
+      ...rateLimitProps(),
+      error: "Could not fetch story metadata. The story may have expired or be unavailable.",
+      attempts: [{ strategy: "api_v1_media_info", reason }],
+    };
+  }
+
+  const finalizeReelItem = async (
+    item: JsonRecord,
+    reelUser: JsonRecord | null,
+    source: InstagramMetadataSource
+  ): Promise<Extract<InstagramMetadataFetchResult, { ok: true }> | null> => {
+    const { enriched, numericPk } = enrichStoryItem(item, reelUser, story.username);
+    const itemUrl = numericPk
+      ? `https://www.instagram.com/stories/${story.username}/${numericPk}/`
+      : story.url;
+    const metadata = normalizeInstagramMediaItem(enriched, { url: itemUrl, source });
+    if (isUsableStoryMetadata(metadata)) {
+      return { ok: true, metadata };
+    }
+
+    if (numericPk && !rateLimit.hit) {
+      try {
+        const payload = await getJson(`/api/v1/media/${numericPk}/info/`);
+        const upgraded = isRecord(payload) ? toRecordArray(payload.items)[0] : undefined;
+        if (upgraded) {
+          const { enriched: upgradedEnriched } = enrichStoryItem(
+            upgraded,
+            reelUser,
+            story.username
+          );
+          const upgradedMeta = normalizeInstagramMediaItem(upgradedEnriched, {
+            url: itemUrl,
+            source: "api_v1_media_info",
+          });
+          if (isUsableStoryMetadata(upgradedMeta)) {
+            return { ok: true, metadata: upgradedMeta };
+          }
+        }
+      } catch {
+        // Ignore upgrade failure and let caller fall back or report failure.
+      }
+    }
+    return null;
+  };
+
+  const attempts: MetadataAttempt[] = [];
+  let hadAmbiguousMultiStory = false;
+  let stopAfterLiveAmbiguity = false;
+
+  // Strategy 1: REST profile lookup + reels_media tray.
+  try {
+    const profile = await getJson(
+      `/api/v1/users/web_profile_info/?username=${encodeURIComponent(story.username)}`
+    );
+    const userObj =
+      isRecord(profile) && isRecord(profile.data) && isRecord(profile.data.user)
+        ? profile.data.user
+        : null;
+    const userId = userObj ? (asString(userObj.id) ?? asString(userObj.pk)) : null;
+    if (!userId) throw new Error("Could not resolve user id");
+
+    const reelsPayload = await getJson(
+      `/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(userId)}`
+    );
+    const reels = extractStoryReelsFromApiPayload(reelsPayload, story.username, userId);
+
+    let hadMulti = false;
+    for (const reel of reels) {
+      if (reel.items.length > 1) hadMulti = true;
+      const matched = selectActiveStoryItem(reel.items, hints);
+      if (!matched) continue;
+      const finalized = await finalizeReelItem(matched, reel.user, "api_v1_reels_media");
+      if (finalized) return finalized;
+    }
+
+    if (hadMulti) {
+      hadAmbiguousMultiStory = true;
+      stopAfterLiveAmbiguity = true;
+      attempts.push({
+        strategy: "api_v1_reels_media",
+        reason: "No active story matches the media on screen",
+      });
+    } else {
+      attempts.push({
+        strategy: "api_v1_reels_media",
+        reason:
+          reels.length === 0 ? "Response contained no story items" : "Story metadata incomplete",
+      });
+    }
+  } catch (error) {
+    attempts.push({
+      strategy: "api_v1_reels_media",
+      reason: error instanceof Error ? error.message : "Request failed",
+    });
+  }
+
+  const usernameRe = new RegExp(escapeRegExp(story.username), "i");
+
+  // Strategy 2: embedded JSON script tags already in the document (unless live API saw >1 story).
+  if (!stopAfterLiveAmbiguity && deps.doc) {
+    try {
+      const scriptTexts: string[] = [];
+      for (const el of deps.doc.querySelectorAll('script[type="application/json"]')) {
+        if (el.textContent) {
+          scriptTexts.push(el.textContent);
+        }
+      }
+      const reels = findStoryReelsInJsonTexts(scriptTexts, story.username, usernameRe);
+      for (const reel of reels) {
+        const matched = selectActiveStoryItem(reel.items, hints, { strictSingleItem: true });
+        if (!matched) continue;
+        const finalized = await finalizeReelItem(matched, reel.user, "document_script_json");
+        if (finalized) return finalized;
+      }
+      attempts.push({
+        strategy: "document_script_json",
+        reason: "No matching story payload found in page scripts",
+      });
+    } catch (error) {
+      attempts.push({
+        strategy: "document_script_json",
+        reason: error instanceof Error ? error.message : "DOM script inspection failed",
+      });
+    }
+  }
+
+  // Strategy 3: fetch story HTML SSR page and parse embedded JSON scripts.
+  if (!stopAfterLiveAmbiguity && !rateLimit.hit) {
+    try {
+      const res = await fetchFn(`${origin}/stories/${encodeURIComponent(story.username)}/`, {
+        method: "GET",
+        credentials: "include",
+        headers: {
+          Accept: "text/html,application/xhtml+xml",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const scriptTexts = extractScriptsFromHtml(html);
+        const reels = findStoryReelsInJsonTexts(scriptTexts, story.username, usernameRe);
+        for (const reel of reels) {
+          if (reel.items.length > 1) hadAmbiguousMultiStory = true;
+          const matched = selectActiveStoryItem(reel.items, hints);
+          if (!matched) continue;
+          const finalized = await finalizeReelItem(matched, reel.user, "html_ssr_json");
+          if (finalized) return finalized;
+        }
+        attempts.push({
+          strategy: "html_ssr_json",
+          status: res.status,
+          reason: "No matching story payload found in HTML response",
+        });
+      } else {
+        recordRateLimit(res);
+        attempts.push({
+          strategy: "html_ssr_json",
+          status: res.status,
+          reason: `HTTP ${res.status}`,
+        });
+      }
+    } catch (error) {
+      attempts.push({
+        strategy: "html_ssr_json",
+        reason: error instanceof Error ? error.message : "Request failed",
+      });
+    }
+  }
+
+  return {
+    ok: false,
+    ...rateLimitProps(),
+    error: hadAmbiguousMultiStory
+      ? "Could not tell which story is showing. Try again or go to the next story."
+      : "Could not fetch story metadata. The story may have expired or be unavailable.",
+    attempts,
+  };
 }

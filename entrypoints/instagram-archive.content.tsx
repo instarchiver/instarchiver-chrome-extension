@@ -10,22 +10,27 @@ import type { AuthStatus } from "@/lib/auth/types";
 import {
   clampHoverPosition,
   collectPostLinks,
+  collectStoryScreenHints,
   resolveHoveredPost,
 } from "@/lib/instagram/hover";
 import {
   fetchInstagramPostMetadata,
-  logInstagramArchiveV2Result,
-  logInstagramMetadataFailure,
-  logInstagramPostMetadata,
-  type InstagramPostMetadata,
+  fetchInstagramStoryMetadata,
 } from "@/lib/instagram/metadata";
 import { runProfileArchive, type PostArchiveStatus } from "@/lib/instagram/profile";
 import {
   extractInstagramProfileUsername,
   extractInstagramShortcode,
   normalizeInstagramPostUrl,
+  parseInstagramStoryUrl,
 } from "@/lib/instagram/url";
-import type { ArchivePostResponse } from "@/lib/posts/types";
+import type {
+  ArchivePostResponse,
+  PostArchiveMessage,
+  StoryArchiveMessage,
+} from "@/lib/posts/types";
+import { normalizeAutoArchiveStories } from "@/lib/settings/auto-archive";
+import { autoArchiveStoriesStorage } from "@/lib/settings/storage";
 import { ArchiveOverlay } from "./instagram-archive/ArchiveOverlay";
 import { applyPostBadge, clearPostBadges } from "./instagram-archive/post-badges";
 import {
@@ -51,7 +56,10 @@ export default defineContentScript({
   runAt: "document_idle",
   async main(ctx) {
     let authStatus: AuthStatus = { authenticated: false, userId: null };
-    let currentPostUrl: string | null = normalizeInstagramPostUrl(window.location.href);
+    // A story page counts as the current "post" so it gets the same archive pill.
+    const pageItemUrl = (rawUrl: string) =>
+      normalizeInstagramPostUrl(rawUrl) ?? parseInstagramStoryUrl(rawUrl)?.url ?? null;
+    let currentPostUrl: string | null = pageItemUrl(window.location.href);
     let currentProfileUsername: string | null = extractInstagramProfileUsername(
       window.location.href
     );
@@ -70,7 +78,10 @@ export default defineContentScript({
     let badgeRafId: number | null = null;
 
     const store = createInstagramArchiveStore({
-      inspectPostV2: (canonicalUrl, { isStale }) => archivePostUrl(canonicalUrl, isStale),
+      inspectPostV2: (canonicalUrl, { isStale }) =>
+        parseInstagramStoryUrl(canonicalUrl)
+          ? archiveStoryUrl(canonicalUrl, isStale)
+          : archivePostUrl(canonicalUrl, isStale),
       archiveProfile: (_username, { signal, onProgress }) => {
         resetPostBadges();
         return runProfileArchive({
@@ -96,6 +107,8 @@ export default defineContentScript({
       onVisibilityChange: () => {
         void reconcileUi();
       },
+      initialPageVisible: document.visibilityState === "visible",
+      initialAutoArchiveStories: false,
     });
     store.setCurrentUrl(currentPostUrl);
     store.setProfileUsername(currentProfileUsername);
@@ -149,50 +162,82 @@ export default defineContentScript({
         doc: document,
       });
       if (!result.ok) {
-        logInstagramMetadataFailure(canonicalUrl, result.error, result.attempts);
         return { ok: false, error: result.error };
       }
-
-      logInstagramPostMetadata(result.metadata);
 
       if (ctx.isInvalid || isStale()) {
         return { ok: false, error: "Session changed." };
       }
 
-      const response = await sendArchive(canonicalUrl, result.metadata);
+      const { raw: _instagramRaw, ...raw } = result.metadata;
+      const response = await sendArchive({ type: "POST_ARCHIVE", url: canonicalUrl, raw });
       if (!response.ok) {
-        return { ok: false, code: response.code, error: response.error };
+        return {
+          ok: false,
+          code: response.code,
+          retryAfterSeconds: response.retryAfterSeconds,
+          error: response.error,
+        };
       }
-      return {
-        ok: true,
-        metadata: result.metadata,
-        created: response.created,
-        post: response.post,
-      };
+      return { ok: true, metadata: result.metadata };
+    }
+
+    async function archiveStoryUrl(
+      storyUrl: string,
+      isStale: () => boolean
+    ): Promise<V2InspectResult> {
+      const hints =
+        parseInstagramStoryUrl(storyUrl)?.mediaId === null && document.body
+          ? collectStoryScreenHints(document.body, {
+              width: window.innerWidth,
+              height: window.innerHeight,
+            })
+          : [];
+      const result = await fetchInstagramStoryMetadata(
+        storyUrl,
+        { origin: window.location.origin, cookie: document.cookie, doc: document },
+        hints
+      );
+      if (!result.ok) {
+        return {
+          ok: false,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: result.retryAfterSeconds }
+            : {}),
+          error: result.error,
+        };
+      }
+
+      if (ctx.isInvalid || isStale()) {
+        return { ok: false, error: "Session changed." };
+      }
+
+      const { raw: _instagramRaw, ...raw } = result.metadata;
+      const response = await sendArchive({ type: "STORY_ARCHIVE", raw });
+      if (!response.ok) {
+        return {
+          ok: false,
+          code: response.code,
+          retryAfterSeconds: response.retryAfterSeconds,
+          error: response.error,
+        };
+      }
+      return { ok: true, metadata: result.metadata };
     }
 
     async function sendArchive(
-      canonicalUrl: string,
-      metadata: InstagramPostMetadata
+      message: PostArchiveMessage | StoryArchiveMessage
     ): Promise<ArchivePostResponse> {
-      const { raw: _instagramRaw, ...rawPayload } = metadata;
       let response: ArchivePostResponse | undefined;
       try {
-        response = (await browser.runtime.sendMessage({
-          type: "POST_ARCHIVE",
-          url: canonicalUrl,
-          raw: rawPayload,
-        })) as ArchivePostResponse | undefined;
+        response = (await browser.runtime.sendMessage(message)) as
+          | ArchivePostResponse
+          | undefined;
       } catch {
-        const reloadError: ArchivePostResponse = {
-          ok: false,
-          error: "Extension was reloaded. Refresh the page and try again.",
-        };
-        logInstagramArchiveV2Result(canonicalUrl, reloadError);
-        return reloadError;
+        return { ok: false, error: "Extension was reloaded. Refresh the page and try again." };
       }
 
-      logInstagramArchiveV2Result(canonicalUrl, response);
       return (
         response ?? { ok: false, error: "Could not reach Instarchiver background service." }
       );
@@ -368,7 +413,7 @@ export default defineContentScript({
     }
 
     function handleUrlChange(rawUrl: string) {
-      const nextPostUrl = normalizeInstagramPostUrl(rawUrl);
+      const nextPostUrl = pageItemUrl(rawUrl);
       const nextProfileUsername = extractInstagramProfileUsername(rawUrl);
       if (nextPostUrl === currentPostUrl && nextProfileUsername === currentProfileUsername) return;
       currentPostUrl = nextPostUrl;
@@ -412,6 +457,16 @@ export default defineContentScript({
       if (activeHoveredElement) scheduleHideHover();
     });
 
+    ctx.addEventListener(document, "visibilitychange", () => {
+      store.setPageVisible(document.visibilityState === "visible");
+    });
+
+    let autoArchiveSettingHydrated = false;
+    const unwatchAutoArchive = autoArchiveStoriesStorage.watch((nextEnabled) => {
+      autoArchiveSettingHydrated = true;
+      store.setAutoArchiveStories(normalizeAutoArchiveStories(nextEnabled));
+    });
+
     const unwatch = authStatusStorage.watch((nextStatus) => {
       const resolved = nextStatus ?? { authenticated: false, userId: null };
       const changed =
@@ -428,6 +483,7 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       unwatch();
+      unwatchAutoArchive();
       cancelHideTimer();
       if (positionRafId !== null) {
         cancelAnimationFrame(positionRafId);
@@ -443,7 +499,11 @@ export default defineContentScript({
       isMounted = false;
     });
 
-    authStatus = await authStatusStorage.getValue();
+    const [storedAuthStatus, storedAutoArchive] = await Promise.all([
+      authStatusStorage.getValue(),
+      autoArchiveStoriesStorage.getValue().catch(() => true),
+    ]);
+    authStatus = storedAuthStatus;
     if (!authStatus.authenticated && !ctx.isInvalid) {
       try {
         const synced = (await browser.runtime.sendMessage({
@@ -457,6 +517,9 @@ export default defineContentScript({
       }
     }
     if (ctx.isInvalid) return;
+    if (!autoArchiveSettingHydrated) {
+      store.setAutoArchiveStories(normalizeAutoArchiveStories(storedAutoArchive));
+    }
     store.syncAuthStatus(authStatus);
     await reconcileUi();
   },

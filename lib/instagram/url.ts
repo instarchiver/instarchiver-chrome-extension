@@ -25,7 +25,7 @@ export const RESERVED_INSTAGRAM_SEGMENTS = new Set([
   "highlights",
 ]);
 
-export const INSTAGRAM_USERNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9])?$/;
+export const INSTAGRAM_USERNAME_RE = /^(?!.*\.\.)[A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?$/;
 
 const MAX_RAW_URL_LENGTH = 8192;
 const MAX_CANONICAL_URL_LENGTH = 2048;
@@ -145,6 +145,31 @@ export function extractInstagramProfileUsername(rawUrl: unknown): string | null 
   }
   const match = /^\/([^/]+)\/?$/.exec(parsed.pathname);
   return match ? validateInstagramUsername(match[1]) : null;
+}
+
+// The first story opened sits at /stories/{username}/ with no media id; highlights aren't matched.
+export function parseInstagramStoryUrl(
+  rawUrl: unknown
+): { url: string; username: string; mediaId: string | null } | null {
+  if (typeof rawUrl !== "string") return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!ALLOWED_INSTAGRAM_HOSTS.has(parsed.hostname.toLowerCase()) || parsed.port) {
+    return null;
+  }
+  const match = /^\/stories\/([^/]+)(?:\/(\d{1,25}))?\/?$/.exec(parsed.pathname);
+  const username = match ? validateInstagramUsername(match[1]) : null;
+  if (!match || !username) return null;
+  const mediaId = match[2] ?? null;
+  return {
+    url: `https://www.instagram.com/stories/${username}/${mediaId ? `${mediaId}/` : ""}`,
+    username,
+    mediaId,
+  };
 }
 
 export function isAllowedInstagramOrigin(rawUrl: string | undefined): boolean {

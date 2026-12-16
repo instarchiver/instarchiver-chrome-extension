@@ -4,11 +4,10 @@ export type PostArchiveMessage = {
   raw?: unknown;
 };
 
-export interface ArchivedPostSummary {
-  id: string;
-  username: string;
-  postUrl: string;
-}
+export type StoryArchiveMessage = {
+  type: "STORY_ARCHIVE";
+  raw: unknown;
+};
 
 export type ArchivePostErrorCode =
   | "SESSION_EXPIRED"
@@ -16,7 +15,7 @@ export type ArchivePostErrorCode =
   | "RATE_LIMITED";
 
 export type ArchivePostResponse =
-  | { ok: true; created: boolean; post: ArchivedPostSummary }
+  | { ok: true }
   | {
       ok: false;
       code?: ArchivePostErrorCode;
@@ -30,5 +29,14 @@ export function isPostArchiveMessage(value: unknown): value is PostArchiveMessag
     value !== null &&
     "type" in value &&
     value.type === "POST_ARCHIVE"
+  );
+}
+
+export function isStoryArchiveMessage(value: unknown): value is StoryArchiveMessage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    value.type === "STORY_ARCHIVE"
   );
 }

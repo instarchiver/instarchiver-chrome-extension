@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowClockwise,
   ArrowSquareOut,
@@ -8,6 +8,8 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import { SITE_URL } from "@/lib/config";
+import { normalizeAutoArchiveStories } from "@/lib/settings/auto-archive";
+import { autoArchiveStoriesStorage } from "@/lib/settings/storage";
 import { useExtensionAuth } from "./use-auth";
 
 const PRIMARY_BUTTON =
@@ -48,6 +50,49 @@ export default function App() {
     retrySync,
   } = useExtensionAuth();
 
+  const autoArchiveSwitchId = useId();
+  const autoArchiveDescId = useId();
+  const [autoArchiveStories, setAutoArchiveStories] = useState<boolean | null>(null);
+  const savingAutoArchiveRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    let hydrated = false;
+
+    const unwatch = autoArchiveStoriesStorage.watch((next) => {
+      if (!active) return;
+      hydrated = true;
+      setAutoArchiveStories(normalizeAutoArchiveStories(next));
+    });
+
+    autoArchiveStoriesStorage
+      .getValue()
+      .catch(() => true)
+      .then((value) => {
+        if (!active || hydrated) return;
+        setAutoArchiveStories(normalizeAutoArchiveStories(value));
+      });
+
+    return () => {
+      active = false;
+      unwatch();
+    };
+  }, []);
+
+  async function toggleAutoArchiveStories() {
+    if (autoArchiveStories === null || savingAutoArchiveRef.current) return;
+    const next = !autoArchiveStories;
+    savingAutoArchiveRef.current = true;
+    try {
+      await autoArchiveStoriesStorage.setValue(next);
+      setAutoArchiveStories(next);
+    } catch {
+      // Keep displayed state aligned with storage if persistence fails.
+    } finally {
+      savingAutoArchiveRef.current = false;
+    }
+  }
+
   const displayName = user ? user.name || user.username : "";
 
   return (
@@ -72,7 +117,7 @@ export default function App() {
       </header>
 
       <main className="p-4">
-        {isHydrating ? (
+        {isHydrating || autoArchiveStories === null ? (
           <div
             className="h-28 animate-pulse rounded-xl border border-border bg-muted motion-reduce:animate-none"
             role="status"
@@ -120,6 +165,38 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-3">
+              <div className="min-w-0 flex-1">
+                <label
+                  htmlFor={autoArchiveSwitchId}
+                  className="block cursor-pointer text-sm font-medium text-foreground"
+                >
+                  Auto-archive stories
+                </label>
+                <p id={autoArchiveDescId} className="text-xs text-muted-foreground">
+                  Save stories automatically while viewing
+                </p>
+              </div>
+              <button
+                id={autoArchiveSwitchId}
+                type="button"
+                role="switch"
+                aria-checked={autoArchiveStories}
+                aria-describedby={autoArchiveDescId}
+                onClick={() => void toggleAutoArchiveStories()}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-reduce:transition-none ${
+                  autoArchiveStories ? "bg-accent" : "bg-input"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`block h-5 w-5 rounded-full bg-white shadow-xs transition-transform motion-reduce:transition-none ${
+                    autoArchiveStories ? "translate-x-5" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
 
             <a
               href={SITE_URL}

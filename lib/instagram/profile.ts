@@ -4,16 +4,15 @@ import { extractInstagramShortcode } from "./url";
 export interface ProfileArchiveCounts {
   processed: number;
   total: number | null;
-  created: number;
-  existing: number;
+  accepted: number;
   failed: number;
 }
 
 export type ProfileArchiveItemResult =
-  | { ok: true; created?: boolean }
+  | { ok: true }
   | { ok: false; code?: ArchivePostErrorCode; error: string };
 
-export type PostArchiveStatus = "queued" | "archiving" | "created" | "existing" | "failed";
+export type PostArchiveStatus = "queued" | "archiving" | "accepted" | "failed";
 
 export interface ProfileArchiveResult {
   status: "done" | "stopped" | "error";
@@ -45,9 +44,8 @@ const DEFAULT_POST_DELAY_MS = 1_000;
 const DEFAULT_MAX_IDLE_SCROLLS = 3;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
 
-function statusOf(result: ProfileArchiveItemResult): "created" | "existing" | "failed" {
-  if (!result.ok) return "failed";
-  return result.created ? "created" : "existing";
+function statusOf(result: ProfileArchiveItemResult): "accepted" | "failed" {
+  return result.ok ? "accepted" : "failed";
 }
 
 function sleep(ms: number): Promise<void> {
@@ -62,8 +60,7 @@ export async function runProfileArchive(deps: RunProfileArchiveDeps): Promise<Pr
   const counts: ProfileArchiveCounts = {
     processed: 0,
     total: null,
-    created: 0,
-    existing: 0,
+    accepted: 0,
     failed: 0,
   };
   const aborted = () => deps.signal?.aborted === true;

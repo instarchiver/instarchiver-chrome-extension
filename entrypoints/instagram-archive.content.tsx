@@ -10,7 +10,7 @@ import type { AuthStatus } from "@/lib/auth/types";
 import {
   clampHoverPosition,
   collectPostLinks,
-  findMediaElement,
+  collectStoryScreenHints,
   resolveHoveredPost,
 } from "@/lib/instagram/hover";
 import {
@@ -186,21 +186,17 @@ export default defineContentScript({
       storyUrl: string,
       isStale: () => boolean
     ): Promise<V2InspectResult> {
-      let visibleMediaUrls: string[] = [];
-      if (parseInstagramStoryUrl(storyUrl)?.mediaId === null && document.body) {
-        // The largest image or video on screen is the open story; its file name identifies it.
-        const media = findMediaElement(document.body, 200, 200) as
-          | HTMLImageElement
-          | HTMLVideoElement
-          | null;
-        visibleMediaUrls = media
-          ? [media.currentSrc, media instanceof HTMLVideoElement ? media.poster : ""]
+      const hints =
+        parseInstagramStoryUrl(storyUrl)?.mediaId === null && document.body
+          ? collectStoryScreenHints(document.body, {
+              width: window.innerWidth,
+              height: window.innerHeight,
+            })
           : [];
-      }
       const result = await fetchInstagramStoryMetadata(
         storyUrl,
         { origin: window.location.origin, cookie: document.cookie, doc: document },
-        visibleMediaUrls
+        hints
       );
       if (!result.ok) {
         return {

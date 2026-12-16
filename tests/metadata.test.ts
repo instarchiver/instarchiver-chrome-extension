@@ -3,6 +3,7 @@ import {
   detectIgAppId,
   extractMediaFromScriptJson,
   extractScriptsFromHtml,
+  extractStoryReelsFromScriptJson,
   fetchInstagramPostMetadata,
   fetchInstagramStoryMetadata,
   getCookieValue,
@@ -513,6 +514,296 @@ describe("fetchInstagramStoryMetadata", () => {
     if (r2.ok) throw new Error("expected failure");
     expect(r2.code).toBe("RATE_LIMITED");
     expect(r2.retryAfterSeconds).toBeUndefined();
+  });
+
+  it("archives a single-item id-less story even when screen hints are empty and enriches owner and productType", async () => {
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels_media: [
+              { id: "9", user: { pk: "9", username: "alice", is_private: false }, items: [] },
+              {
+                id: "highlight:123",
+                reel_type: "highlight_reel",
+                user: { pk: "9", username: "alice" },
+                items: [
+                  {
+                    pk: "999",
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [{ url: "https://cdn.example.com/highlight.jpg", width: 1080, height: 1920 }],
+                    },
+                  },
+                ],
+              },
+              {
+                id: "9",
+                user: { pk: "9", username: "alice", is_private: false },
+                items: [
+                  {
+                    pk: "444",
+                    media_type: 2,
+                    image_versions2: {
+                      candidates: [{ url: "https://cdn.example.com/thumb444.jpg", width: 1080, height: 1920 }],
+                    },
+                    video_versions: [
+                      { url: "https://cdn.example.com/video444.mp4", width: 1080, height: 1920, type: 101 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { mediaUrls: [], takenAtTimestamps: [] }
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("444");
+    expect(result.metadata.productType).toBe("story");
+    expect(result.metadata.owner?.username).toBe("alice");
+    expect(result.metadata.owner?.isPrivate).toBe(false);
+    expect(result.metadata.media[0].videoUrl).toBe("https://cdn.example.com/video444.mp4");
+  });
+
+  it("matches multi-story reels by filename stem and exact taken_at timestamp", async () => {
+    const ts1 = 1_713_348_930;
+    const ts2 = 1_713_348_931;
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/?username=alice")) {
+        return makeResponse(JSON.stringify({ data: { user: { id: "9" } } }));
+      }
+      if (url.includes("/feed/reels_media/?reel_ids=9")) {
+        return makeResponse(
+          JSON.stringify({
+            reels: {
+              "9": {
+                user: { pk: "9", username: "alice" },
+                items: [
+                  {
+                    pk: "101",
+                    taken_at: ts1,
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [
+                        {
+                          url: "https://cdn.example.com/v/t51/123456789012345_n.jpg",
+                          width: 1080,
+                          height: 1920,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    pk: "102",
+                    taken_at_timestamp: ts2,
+                    media_type: 2,
+                    image_versions2: {
+                      candidates: [
+                        {
+                          url: "https://cdn.example.com/v/t51/999999999999999_n.jpg",
+                          width: 1080,
+                          height: 1920,
+                        },
+                      ],
+                    },
+                    video_versions: [
+                      { url: "https://cdn.example.com/video102.mp4", width: 1080, height: 1920, type: 101 },
+                    ],
+                  },
+                ],
+              },
+            },
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // Match story 101 by .webp cover stem against .jpg candidate
+    const stemMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { mediaUrls: ["https://scontent.cdninstagram.com/v/t51/123456789012345_n.webp?stp=c0,0"] }
+    );
+    if (!stemMatch.ok) throw new Error("expected stem match");
+    expect(stemMatch.metadata.pk).toBe("101");
+
+    // Match story 101 even when batch-uploaded 1s apart from story 102
+    const timeMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { takenAtTimestamps: [ts1] }
+    );
+    if (!timeMatch.ok) throw new Error("expected timestamp match");
+    expect(timeMatch.metadata.pk).toBe("101");
+
+    const secondTimeMatch = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn },
+      { takenAtTimestamps: [ts2] }
+    );
+    if (!secondTimeMatch.ok) throw new Error("expected second timestamp match");
+    expect(secondTimeMatch.metadata.pk).toBe("102");
+  });
+
+  it("upgrades incomplete video items via media info and falls back to document_script_json or html_ssr_json", async () => {
+    const activeTakenAt = 1_733_700_000;
+    const doc = {
+      querySelectorAll: () =>
+        [
+          {
+            textContent: JSON.stringify({
+              xdt_api__v1__feed__reels_media: {
+                reels_media: [
+                  {
+                    id: "9",
+                    user: { pk: "9", username: "alice" },
+                    items: [
+                      {
+                        pk: "555",
+                        taken_at: activeTakenAt,
+                        media_type: 2,
+                        image_versions2: {
+                          candidates: [{ url: "https://cdn.example.com/thumb555.jpg", width: 1080, height: 1920 }],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          },
+        ] as unknown as NodeListOf<Element>,
+    };
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/")) {
+        return makeResponse("error", { status: 500 });
+      }
+      if (url.includes("/api/v1/media/555/info/")) {
+        return makeResponse(
+          JSON.stringify({
+            items: [
+              {
+                pk: "555",
+                taken_at: activeTakenAt,
+                media_type: 2,
+                image_versions2: {
+                  candidates: [{ url: "https://cdn.example.com/thumb555.jpg", width: 1080, height: 1920 }],
+                },
+                video_versions: [
+                  { url: "https://cdn.example.com/video555.mp4", width: 1080, height: 1920, type: 101 },
+                ],
+              },
+            ],
+          })
+        );
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    expect(
+      extractStoryReelsFromScriptJson(JSON.parse(doc.querySelectorAll()[0].textContent), "alice")
+    ).toHaveLength(1);
+
+    // Rejects stale single item in document_script_json when hints are empty.
+    const emptyHintsResult = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn, doc },
+      { mediaUrls: [], takenAtTimestamps: [] }
+    );
+    expect(emptyHintsResult.ok).toBe(false);
+
+    // Succeeds and upgrades incomplete video when timestamp hint matches.
+    const result = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/alice/",
+      { fetchFn, doc },
+      { takenAtTimestamps: [activeTakenAt] }
+    );
+
+    if (!result.ok) throw new Error("expected success");
+    expect(result.metadata.pk).toBe("555");
+    expect(result.metadata.productType).toBe("story");
+    expect(result.metadata.owner?.username).toBe("alice");
+    expect(result.metadata.media[0].videoUrl).toBe("https://cdn.example.com/video555.mp4");
+  });
+
+  it("falls back to html_ssr_json on 500, and skips SSR fetch while preserving 429 Retry-After", async () => {
+    const ssrHtml = `
+      <html><body>
+        <script type="application/json">${JSON.stringify({
+          xdt_api__v1__feed__reels_media: {
+            reels_media: [
+              {
+                id: "77",
+                user: { pk: "77", username: "ruangsuaravokal" },
+                items: [
+                  {
+                    id: "SW5zdGFncmFtTWVkaWE6MQ==",
+                    code: "Df4Cd5oH9Gv",
+                    media_type: 1,
+                    image_versions2: {
+                      candidates: [
+                        { url: "https://cdn.example.com/ssr_story.jpg", width: 1080, height: 1920 },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        })}</script>
+      </body></html>
+    `;
+
+    const fetch500 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/web_profile_info/")) {
+        return makeResponse("error", { status: 500 });
+      }
+      if (url === "https://www.instagram.com/stories/ruangsuaravokal/") {
+        return makeResponse(ssrHtml, { status: 200 });
+      }
+      return makeResponse("", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const ssrResult = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/ruangsuaravokal/",
+      { fetchFn: fetch500 }
+    );
+    if (!ssrResult.ok) throw new Error("expected success");
+    expect(ssrResult.metadata.source).toBe("html_ssr_json");
+    expect(ssrResult.metadata.pk).toBe("4032984317144584623");
+    expect(ssrResult.metadata.owner?.username).toBe("ruangsuaravokal");
+
+    const fetch429 = vi.fn(async () =>
+      makeResponse("rate limited", { status: 429, headers: { "Retry-After": "45" } })
+    ) as unknown as typeof fetch;
+
+    const rateLimited = await fetchInstagramStoryMetadata(
+      "https://www.instagram.com/stories/ruangsuaravokal/",
+      { fetchFn: fetch429 }
+    );
+    expect(rateLimited.ok).toBe(false);
+    if (rateLimited.ok) throw new Error("expected failure");
+    expect(rateLimited.code).toBe("RATE_LIMITED");
+    expect(rateLimited.retryAfterSeconds).toBe(45);
+    expect(fetch429).toHaveBeenCalledTimes(1);
   });
 });
 
